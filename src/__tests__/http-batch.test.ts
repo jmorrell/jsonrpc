@@ -265,16 +265,38 @@ describe("newHttpBatchRpcResponse", () => {
     expect(res.headers.get("Content-Type")).toBe("application/json");
   });
 
-  it("returns 204 for notification", async () => {
+  it("executes notification and returns 204", async () => {
     const fn = vi.fn();
     const svc = { doStuff: fn };
     const req = new Request("http://localhost/rpc", {
       method: "POST",
-      body: JSON.stringify({ jsonrpc: "2.0", method: "doStuff" }),
+      body: JSON.stringify({ jsonrpc: "2.0", method: "doStuff", params: { ok: true } }),
     });
     const res = await newHttpBatchRpcResponse(req, svc);
     expect(res.status).toBe(204);
-    expect(fn).not.toHaveBeenCalled();
+    expect(fn).toHaveBeenCalledOnce();
+    expect(fn).toHaveBeenCalledWith({ ok: true });
+  });
+
+  it("returns 200 with JSON body for named params request", async () => {
+    const svc = {
+      greet({ name }: { name: string }) {
+        return `Hello, ${name}!`;
+      },
+    };
+    const req = new Request("http://localhost/rpc", {
+      method: "POST",
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "greet",
+        params: { name: "Ada" },
+      }),
+    });
+    const res = await newHttpBatchRpcResponse(req, svc);
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json).toEqual({ jsonrpc: "2.0", id: 1, result: "Hello, Ada!" });
   });
 
   it("returns 200 with JSON body for normal request", async () => {

@@ -1,10 +1,12 @@
 // JSON-RPC 2.0 wire format types
 
+export type JsonRpcParams = unknown[] | Record<string, unknown>;
+
 export type JsonRpcRequest = {
   jsonrpc: "2.0";
   id?: string | number | null;
   method: string;
-  params?: unknown[];
+  params?: JsonRpcParams;
 };
 
 export type JsonRpcSuccessResponse = {
@@ -44,7 +46,6 @@ export type RpcProtocolErrorCode =
   | "INVALID_RESPONSE" // response fails structural validation
   | "NULL_RESPONSE_ID" // response has null/undefined ID
   | "UNKNOWN_RESPONSE_ID" // no pending call for response ID
-  | "NOTIFICATION_RECEIVED" // unsupported notification received
   | "HANDLER_ERROR" // service method threw
   | "SEND_FAILED"; // transport.send threw
 
@@ -116,7 +117,7 @@ export class RpcError extends Error {
  */
 export function createRequest(
   method: string,
-  params?: unknown[],
+  params?: JsonRpcParams,
   idGenerator?: () => number | string,
 ): JsonRpcRequest {
   const req: JsonRpcRequest = {
@@ -128,25 +129,35 @@ export function createRequest(
     req.id = idGenerator();
   }
 
-  if (params && params.length > 0) {
+  if (params !== undefined && (!Array.isArray(params) || params.length > 0)) {
     req.params = params;
   }
 
   return req;
 }
 
+function isStructuredParams(params: unknown): params is JsonRpcParams {
+  return Array.isArray(params) || (typeof params === "object" && params !== null);
+}
+
 /**
  * Type guard to check if a given object is a valid JSON-RPC 2.0 request.
- * Only accepts by-position params (arrays). Named params (objects) are rejected.
+ * Accepts omitted params, by-position params (array), or by-name params (object).
  */
 export function isJsonRpcRequest(req: unknown): req is JsonRpcRequest {
-  if (typeof req !== "object" || req === null) return false;
+  if (typeof req !== "object" || req === null || Array.isArray(req)) return false;
   const r = req as Record<string, unknown>;
-  return (
-    r.jsonrpc === "2.0" &&
-    typeof r.method === "string" &&
-    (r.params === undefined || Array.isArray(r.params))
-  );
+  if (r.jsonrpc !== "2.0" || typeof r.method !== "string") return false;
+  if (
+    "id" in r &&
+    r.id !== undefined &&
+    typeof r.id !== "string" &&
+    typeof r.id !== "number" &&
+    r.id !== null
+  ) {
+    return false;
+  }
+  return r.params === undefined || isStructuredParams(r.params);
 }
 
 export function errorResponse(
@@ -196,46 +207,35 @@ export async function processSingleRequest(
     return errorResponse(null, -32600, "Invalid Request");
   }
 
-  const isNotification = !("id" in body);
-
-  // Notifications are not supported — ignore without executing
-  if (isNotification) {
-    options?.onError?.(
-      new RpcProtocolError(
-        "NOTIFICATION_RECEIVED",
-        `Received JSON-RPC notification for method "${body.method}" — notifications are not supported`,
-      ),
-    );
-    return null;
-  }
-
+  const isNotification = !("id" in body) || body.id === undefined;
   const id = body.id ?? null;
   const { method, params } = body;
 
-  // Reject rpc.-prefixed methods (spec-reserved)
-  if (method.startsWith("rpc.")) {
-    return errorResponse(id, -32601, "Method not found");
-  }
-
-  // Reject Object.prototype methods (security)
-  if (method in Object.prototype) {
-    return errorResponse(id, -32601, "Method not found");
-  }
-
-  // Reject non-function service properties
-  if (typeof service[method] !== "function") {
-    return errorResponse(id, -32601, "Method not found");
+  // Reject rpc.-prefixed methods (spec-reserved), Object.prototype methods (security),
+  // and non-function service properties. Notifications never produce a response.
+  if (
+    method.startsWith("rpc.") ||
+    method in Object.prototype ||
+    typeof service[method] !== "function"
+  ) {
+    return isNotification ? null : errorResponse(id, -32601, "Method not found");
   }
 
   try {
-    const result = await service[method](...(params ?? []));
-    return successResponse(id, result);
+    const result =
+      params === undefined
+        ? await service[method]()
+        : Array.isArray(params)
+          ? await service[method](...params)
+          : await service[method](params);
+    return isNotification ? null : successResponse(id, result);
   } catch (err) {
     options?.onError?.(
       new RpcProtocolError("HANDLER_ERROR", `Handler for "${method}" threw`, {
         cause: err,
       }),
     );
+    if (isNotification) return null;
     const { code, message, data } = options?.serializeError
       ? options.serializeError(err, method)
       : extractError(err);

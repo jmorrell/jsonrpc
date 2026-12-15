@@ -102,25 +102,11 @@ export default {
 
 ## JSON-RPC Spec Support
 
-This library complies with the JSON-RPC 2.0 Spec, however it intentionally leaves out support for two features:
+This library implements the [JSON-RPC 2.0 Specification](https://www.jsonrpc.org/specification), including:
 
-_Notifications_
-
-Only requests are allowed. You can use a request with a `void` return if you do not need a response.
-
-_Named arguments_
-
-In order to work nicely with TypeScript, we only accept positional arguments. Named params are
-rejected with `-32602 Invalid params`. Note that you can use one argment with an object as the
-first parameter to immitate using named arguments.
-
-```ts
-// Instead of this
-example(a: string, b: string, c: string): string
-
-// write your function like this:
-example({ a: string, b: string, c: string}): string
-```
+- **Positional and named parameters** — array `params` are spread as positional arguments (`method(...params)`), while object `params` are passed as a single object argument (`method(params)`). That means a TypeScript method like `example({ a, b }: { a: string; b: string })` works seamlessly whether called from the typed proxy (`params: [{ a, b }]`) or by a standard JSON-RPC / MCP client using named parameters (`params: { a, b }`).
+- **Notifications** — requests without an `id` execute the target method on the server and produce no response (`processRpc` returns `null`, HTTP returns `204 No Content`, WebSocket sends nothing). Any handler errors on notifications are reported to `onError` (`HANDLER_ERROR`) without sending an error response.
+- **Batches** — mixed batches of requests and notifications execute concurrently, returning only responses for non-notification requests (or `null` / `204` if all items are notifications).
 
 ## HTTP client API
 
@@ -343,17 +329,16 @@ HTTP failures do not establish whether the server executed the request.
 
 Protocol-level issues (malformed messages, unknown response IDs, transport failures) are reported via the `onError` callback as `RpcProtocolError` instances. Each has a `code` string:
 
-| Code                    | Meaning                                 |
-| ----------------------- | --------------------------------------- |
-| `PARSE_ERROR`           | Malformed JSON on transport             |
-| `INVALID_MESSAGE`       | Non-object message received             |
-| `UNROUTABLE_MESSAGE`    | Message is neither request nor response |
-| `INVALID_RESPONSE`      | Response fails structural validation    |
-| `NULL_RESPONSE_ID`      | Response has null/undefined ID          |
-| `UNKNOWN_RESPONSE_ID`   | No pending call for response ID         |
-| `NOTIFICATION_RECEIVED` | Unsupported notification received       |
-| `HANDLER_ERROR`         | Service method threw                    |
-| `SEND_FAILED`           | Transport send threw                    |
+| Code                  | Meaning                                 |
+| --------------------- | --------------------------------------- |
+| `PARSE_ERROR`         | Malformed JSON on transport             |
+| `INVALID_MESSAGE`     | Non-object message received             |
+| `UNROUTABLE_MESSAGE`  | Message is neither request nor response |
+| `INVALID_RESPONSE`    | Response fails structural validation    |
+| `NULL_RESPONSE_ID`    | Response has null/undefined ID          |
+| `UNKNOWN_RESPONSE_ID` | No pending call for response ID         |
+| `HANDLER_ERROR`       | Service method threw                    |
+| `SEND_FAILED`         | Transport send threw                    |
 
 ## License
 

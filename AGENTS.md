@@ -38,16 +38,16 @@ Last verified: 2026-02-16
 
 Single public entry point via index.ts:
 
-- `@jmorrell/jsonrpc` - newHttpBatchRpcResponse, newHttpBatchRpcSession, newWorkersWebSocketRpcResponse, newWorkersWebSocketRpcSession, newWebSocketRpcSession, newWorkersRpcResponse, RpcSession, processRpc, RpcError, RpcProtocolError (plus type exports: RpcRequestFn, RpcFetchOptions, RpcClientOptions, RpcTransport, RpcSessionOptions, RpcHandlerOptions, RpcProtocolErrorCode, PromisifyMethods, JsonRpcRequest, JsonRpcResponse, JsonRpcSuccessResponse, JsonRpcErrorResponse)
+- `@jmorrell/jsonrpc` - newHttpBatchRpcResponse, newHttpBatchRpcSession, newWorkersWebSocketRpcResponse, newWorkersWebSocketRpcSession, newWebSocketRpcSession, newWorkersRpcResponse, RpcSession, processRpc, RpcError, RpcProtocolError (plus type exports: RpcRequestFn, RpcFetchOptions, RpcClientOptions, RpcTransport, RpcSessionOptions, RpcHandlerOptions, RpcProtocolErrorCode, PromisifyMethods, JsonRpcParams, JsonRpcRequest, JsonRpcResponse, JsonRpcSuccessResponse, JsonRpcErrorResponse)
 
 ## Conventions
 
 - Always run `npm run fmt` before committing to ensure code passes CI formatting checks
 - Zero runtime dependencies
-- By-position params only (arrays, not named objects) per JSON-RPC 2.0
+- Supports both by-position params (arrays, spread to handler) and by-name params (objects, passed as single argument) per JSON-RPC 2.0
 - Single entry point via index.ts -- consumers import from @jmorrell/jsonrpc
 - core.ts is internal; public API re-exports what consumers need from it
-- Notifications are not supported (ignored server-side, no client API)
+- Notifications (requests without `id`) execute server-side and produce no response (`null` / HTTP `204`)
 
 ## Module Dependency Rules
 
