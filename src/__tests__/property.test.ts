@@ -33,14 +33,17 @@ function isValidResponse(res: unknown): res is JsonRpcResponse {
 }
 
 describe("property-based tests", () => {
-  it("any valid JsonRpcRequest produces a valid JsonRpcResponse", async () => {
+  it("any valid JsonRpcRequest (positional or named params) produces a valid JsonRpcResponse", async () => {
     await fc.assert(
       fc.asyncProperty(
         fc.record({
           jsonrpc: fc.constant("2.0" as const),
           id: fc.oneof(fc.integer(), fc.string(), fc.constant(null)),
           method: fc.constantFrom("echo", "add", "noop"),
-          params: fc.array(fc.jsonValue(), { maxLength: 5 }),
+          params: fc.oneof(
+            fc.array(fc.jsonValue(), { maxLength: 5 }),
+            fc.dictionary(fc.string(), fc.jsonValue(), { maxKeys: 5 }),
+          ),
         }),
         async (request) => {
           const result = await processRpc(request, service);
@@ -49,6 +52,33 @@ describe("property-based tests", () => {
         },
       ),
       { numRuns: 200 },
+    );
+  });
+
+  it("any valid notification produces null and executes the handler", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.record({
+          jsonrpc: fc.constant("2.0" as const),
+          method: fc.constant("record"),
+          params: fc.oneof(
+            fc.array(fc.jsonValue(), { maxLength: 3 }),
+            fc.dictionary(fc.string(), fc.jsonValue(), { maxKeys: 3 }),
+          ),
+        }),
+        async (notification) => {
+          let called = false;
+          const svc = {
+            record(..._args: unknown[]) {
+              called = true;
+            },
+          };
+          const result = await processRpc(notification, svc);
+          expect(result).toBeNull();
+          expect(called).toBe(true);
+        },
+      ),
+      { numRuns: 100 },
     );
   });
 

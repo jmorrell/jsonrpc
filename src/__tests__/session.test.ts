@@ -1368,19 +1368,20 @@ describe("session error resilience", () => {
   });
 
   describe("Incoming notification", () => {
-    it("incoming notification is not executed and is logged via onError", async () => {
+    it("executes incoming notification without sending a response", async () => {
       const [transportA, transportB] = createLinkedTransports();
 
       const errors: unknown[] = [];
-      let handlerWasCalled = false;
+      const receivedArgs: unknown[] = [];
+      const sentByA = vi.spyOn(transportA, "send");
 
       type TestMethodService = {
-        testMethod(): Promise<void>;
+        testMethod(payload?: { event: string }): Promise<void>;
       };
 
       const initiatorService: TestMethodService = {
-        testMethod(): Promise<void> {
-          handlerWasCalled = true;
+        testMethod(payload?: { event: string }): Promise<void> {
+          receivedArgs.push(payload);
           return Promise.resolve();
         },
       };
@@ -1408,26 +1409,59 @@ describe("session error resilience", () => {
       );
 
       // Inject a notification (request without id) into session A
-      const notificationJSON = JSON.stringify({
-        jsonrpc: "2.0",
-        method: "testMethod",
-      });
-      transportB.send(notificationJSON);
+      transportB.send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "testMethod",
+          params: { event: "ready" },
+        }),
+      );
 
       // Wait for notification to be processed
       await new Promise((resolve) => setTimeout(resolve, 10));
 
-      // Verify handler was NOT called
-      expect(handlerWasCalled).toBe(false);
+      // Verify handler WAS called with named params, no response sent, no error logged
+      expect(receivedArgs).toEqual([{ event: "ready" }]);
+      expect(sentByA).not.toHaveBeenCalled();
+      expect(errors).toHaveLength(0);
 
-      // Verify error was logged (from initiator's onError)
-      const initiatorErrors = errors;
-      expect(initiatorErrors.length).toBeGreaterThan(0);
-      const notifError = initiatorErrors.find(
-        (err) => err instanceof RpcProtocolError && err.code === "NOTIFICATION_RECEIVED",
+      sessionA.close();
+      sessionB.close();
+    });
+
+    it("reports HANDLER_ERROR via onError and sends no response when notification handler throws", async () => {
+      const [transportA, transportB] = createLinkedTransports();
+
+      const errors: unknown[] = [];
+      const sentByA = vi.spyOn(transportA, "send");
+      const boom = new Error("notif failed");
+
+      const sessionA = new RpcSession(
+        transportA,
+        {
+          failNotify() {
+            throw boom;
+          },
+        },
+        {
+          role: "initiator",
+          onError(err) {
+            errors.push(err);
+          },
+        },
       );
-      expect(notifError).toBeDefined();
-      expect((notifError as RpcProtocolError).message).toContain("notification");
+
+      const sessionB = new RpcSession(transportB, {}, { role: "acceptor" });
+
+      transportB.send(JSON.stringify({ jsonrpc: "2.0", method: "failNotify" }));
+
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      expect(sentByA).not.toHaveBeenCalled();
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toBeInstanceOf(RpcProtocolError);
+      expect((errors[0] as RpcProtocolError).code).toBe("HANDLER_ERROR");
+      expect((errors[0] as RpcProtocolError).cause).toBe(boom);
 
       sessionA.close();
       sessionB.close();
@@ -1640,13 +1674,8 @@ describe("session error resilience", () => {
       }),
     );
 
-    // 4. Notification
-    transportB.send(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        method: "echo",
-      }),
-    );
+    // 4. Non-object JSON message
+    transportB.send(JSON.stringify("not an object"));
 
     // Wait for all errors to be processed
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -1657,7 +1686,7 @@ describe("session error resilience", () => {
     expect(codes).toContain("PARSE_ERROR");
     expect(codes).toContain("UNKNOWN_RESPONSE_ID");
     expect(codes).toContain("UNROUTABLE_MESSAGE");
-    expect(codes).toContain("NOTIFICATION_RECEIVED");
+    expect(codes).toContain("INVALID_MESSAGE");
 
     // Verify session still works - make multiple successful calls
     const result1 = await sessionA.remote.echo("recovery1");
@@ -1993,5 +2022,139 @@ describe("Symbol.dispose", () => {
     sessionA[Symbol.dispose]();
 
     expect(closeCalled).toBe(true);
+  });
+});
+
+describe("session.notify (client-side notifications)", () => {
+  it("sends notifications without id in both directions and produces no reply frames", async () => {
+    const [transportA, transportB] = createLinkedTransports();
+    const sendSpyA = vi.spyOn(transportA, "send");
+    const sendSpyB = vi.spyOn(transportB, "send");
+
+    const serverEvents: Array<string> = [];
+    const clientEvents: Array<{ message: string }> = [];
+
+    const serverService = {
+      log(entry: string) {
+        serverEvents.push(entry);
+      },
+      add(a: number, b: number) {
+        return a + b;
+      },
+    };
+    const clientService = {
+      onEvent(event: { message: string }) {
+        clientEvents.push(event);
+      },
+    };
+
+    const sessionA = new RpcSession<typeof serverService, typeof clientService>(
+      transportA,
+      clientService,
+      { role: "initiator" },
+    );
+    const sessionB = new RpcSession<typeof clientService, typeof serverService>(
+      transportB,
+      serverService,
+      { role: "acceptor" },
+    );
+
+    const retA = sessionA.notify.log("from-client");
+    const retB = sessionB.notify.onEvent({ message: "from-server" });
+    expect(retA).toBeUndefined();
+    expect(retB).toBeUndefined();
+
+    // Let async processRpc complete on both sides
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(serverEvents).toEqual(["from-client"]);
+    expect(clientEvents).toEqual([{ message: "from-server" }]);
+
+    // Exactly 1 outgoing message per side (no reply frames sent back)
+    expect(sendSpyA).toHaveBeenCalledTimes(1);
+    expect(sendSpyB).toHaveBeenCalledTimes(1);
+
+    const sentA = JSON.parse(sendSpyA.mock.calls[0][0]);
+    const sentB = JSON.parse(sendSpyB.mock.calls[0][0]);
+    expect(sentA).toEqual({ jsonrpc: "2.0", method: "log", params: ["from-client"] });
+    expect(sentB).toEqual({
+      jsonrpc: "2.0",
+      method: "onEvent",
+      params: [{ message: "from-server" }],
+    });
+    expect("id" in sentA).toBe(false);
+    expect("id" in sentB).toBe(false);
+
+    // Notifications did not consume request IDs (first request still uses id 1)
+    const sum = await sessionA.remote.add(2, 3);
+    expect(sum).toBe(5);
+    const reqA = JSON.parse(sendSpyA.mock.calls[1][0]);
+    expect(reqA.id).toBe(1);
+
+    sessionA.close();
+    sessionB.close();
+  });
+
+  it("reports SEND_FAILED via onError when session is closed or transport.send throws", () => {
+    const [transportA, transportB] = createLinkedTransports();
+    const errors: RpcProtocolError[] = [];
+
+    const sessionA = new RpcSession<{ ping(): void }, Record<string, never>>(
+      transportA,
+      {},
+      { role: "initiator", onError: (err) => errors.push(err) },
+    );
+    const sessionB = new RpcSession<Record<string, never>, { ping(): void }>(
+      transportB,
+      { ping() {} },
+      { role: "acceptor" },
+    );
+
+    // Transport throws while open
+    vi.spyOn(transportA, "send").mockImplementationOnce(() => {
+      throw new Error("socket broken");
+    });
+    expect(() => sessionA.notify.ping()).not.toThrow();
+    expect(errors).toHaveLength(1);
+    expect(errors[0].code).toBe("SEND_FAILED");
+
+    // Session closed
+    sessionA.close();
+    expect(() => sessionA.notify.ping()).not.toThrow();
+    expect(errors).toHaveLength(2);
+    expect(errors[1].code).toBe("SEND_FAILED");
+
+    sessionB.close();
+  });
+
+  it("does not send an error reply when remote handler throws on a notification", async () => {
+    const [transportA, transportB] = createLinkedTransports();
+    const sendSpyB = vi.spyOn(transportB, "send");
+    const serverErrors: RpcProtocolError[] = [];
+
+    const sessionA = new RpcSession<{ explode(): void }, Record<string, never>>(
+      transportA,
+      {},
+      { role: "initiator" },
+    );
+    const sessionB = new RpcSession<Record<string, never>, { explode(): void }>(
+      transportB,
+      {
+        explode() {
+          throw new Error("boom");
+        },
+      },
+      { role: "acceptor", onError: (err) => serverErrors.push(err) },
+    );
+
+    sessionA.notify.explode();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(sendSpyB).not.toHaveBeenCalled();
+    expect(serverErrors).toHaveLength(1);
+    expect(serverErrors[0].code).toBe("HANDLER_ERROR");
+
+    sessionA.close();
+    sessionB.close();
   });
 });

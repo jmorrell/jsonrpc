@@ -1,6 +1,7 @@
 import type {
   JsonRpcRequest,
   JsonRpcResponse,
+  NotifyMethods,
   PromisifyMethods,
   RpcHandlerOptions,
 } from "./core.js";
@@ -118,7 +119,7 @@ type PendingCall = {
  */
 export function newHttpBatchRpcSession<T extends object>(
   options: RpcClientOptions,
-): PromisifyMethods<T> & Disposable {
+): Omit<PromisifyMethods<T>, "notify"> & { readonly notify: NotifyMethods<T> } & Disposable {
   let transport: RpcRequestFn;
 
   if (typeof options === "string") {
@@ -155,6 +156,8 @@ export function newHttpBatchRpcSession<T extends object>(
 
     try {
       const responseText = await transport(body);
+      if (calls.length === 0) return;
+
       const parsed = JSON.parse(responseText);
 
       if (isSingleRequest) {
@@ -219,6 +222,19 @@ export function newHttpBatchRpcSession<T extends object>(
     }
   }
 
+  const notifyProxy = new Proxy({} as NotifyMethods<T>, {
+    get(_target, prop) {
+      if (typeof prop === "symbol") return undefined;
+      if (RESERVED_PROPS.has(prop)) return undefined;
+
+      return (...args: unknown[]): void => {
+        const req = createRequest(prop, args);
+        pendingRequests.push(req);
+        scheduleFlush();
+      };
+    },
+  });
+
   return new Proxy(
     {},
     {
@@ -228,7 +244,7 @@ export function newHttpBatchRpcSession<T extends object>(
         }
         if (typeof prop === "symbol") return undefined;
         if (RESERVED_PROPS.has(prop as string)) return undefined;
-        if (prop === "notify") return undefined;
+        if (prop === "notify") return notifyProxy;
 
         return (...args: unknown[]) => {
           const id = nextId++;
@@ -241,7 +257,7 @@ export function newHttpBatchRpcSession<T extends object>(
         };
       },
     },
-  ) as PromisifyMethods<T> & Disposable;
+  ) as Omit<PromisifyMethods<T>, "notify"> & { readonly notify: NotifyMethods<T> } & Disposable;
 }
 
 export { RpcError } from "./core.js";

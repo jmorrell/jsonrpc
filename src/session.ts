@@ -7,7 +7,7 @@ import {
   RESERVED_PROPS,
 } from "./core.js";
 import type { RpcHandlerOptions } from "./core.js";
-import type { JsonRpcErrorResponse, PromisifyMethods } from "./core.js";
+import type { JsonRpcErrorResponse, NotifyMethods, PromisifyMethods } from "./core.js";
 
 export { RpcError, RpcProtocolError } from "./core.js";
 export type { RpcProtocolErrorCode } from "./core.js";
@@ -40,6 +40,7 @@ type PendingCall = {
 
 class RpcSessionImpl<TRemote extends object, TLocal extends object> {
   readonly remote: PromisifyMethods<TRemote>;
+  readonly notify: NotifyMethods<TRemote>;
   private nextId: number;
   private readonly idStep: number;
   private readonly pendingCalls = new Map<number | string, PendingCall>();
@@ -136,6 +137,33 @@ class RpcSessionImpl<TRemote extends object, TLocal extends object> {
         };
       },
     }) as PromisifyMethods<TRemote>;
+
+    this.notify = new Proxy({} as NotifyMethods<TRemote>, {
+      get: (_target, prop) => {
+        if (typeof prop === "symbol") return undefined;
+        if (RESERVED_PROPS.has(prop)) return undefined;
+
+        return (...args: Array<unknown>): void => {
+          if (this.closed) {
+            this.onError?.(
+              new RpcProtocolError("SEND_FAILED", "Cannot send notification: session is closed"),
+            );
+            return;
+          }
+
+          const req = createRequest(prop, args);
+          try {
+            this.transport.send(JSON.stringify(req));
+          } catch (err) {
+            this.onError?.(
+              new RpcProtocolError("SEND_FAILED", "Failed to send JSON-RPC notification", {
+                cause: err,
+              }),
+            );
+          }
+        };
+      },
+    });
   }
 
   private async handleIncomingRequest(parsed: unknown): Promise<void> {
@@ -228,6 +256,10 @@ export class RpcSession<TRemote extends object, TLocal extends object> {
 
   get remote(): PromisifyMethods<TRemote> {
     return this.#impl.remote;
+  }
+
+  get notify(): NotifyMethods<TRemote> {
+    return this.#impl.notify;
   }
 
   onClose(handler: () => void): void {
