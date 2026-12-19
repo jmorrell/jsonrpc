@@ -35,6 +35,12 @@ export type PromisifyMethods<T extends object> = {
   [K in keyof T]: Promisify<T[K]>;
 };
 
+type Notify<T> = T extends (...args: infer A) => any ? (...args: A) => void : never;
+
+export type NotifyMethods<T extends object> = {
+  [K in keyof T]: Notify<T[K]>;
+};
+
 // Proxy handler reserved properties that should not be proxied to remote calls
 export const RESERVED_PROPS = new Set(["then", "toJSON"]);
 

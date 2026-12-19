@@ -38,7 +38,7 @@ Last verified: 2026-02-16
 
 Single public entry point via index.ts:
 
-- `@jmorrell/jsonrpc` - newHttpBatchRpcResponse, newHttpBatchRpcSession, newWorkersWebSocketRpcResponse, newWorkersWebSocketRpcSession, newWebSocketRpcSession, newWorkersRpcResponse, RpcSession, processRpc, RpcError, RpcProtocolError (plus type exports: RpcRequestFn, RpcFetchOptions, RpcClientOptions, RpcTransport, RpcSessionOptions, RpcHandlerOptions, RpcProtocolErrorCode, PromisifyMethods, JsonRpcParams, JsonRpcRequest, JsonRpcResponse, JsonRpcSuccessResponse, JsonRpcErrorResponse)
+- `@jmorrell/jsonrpc` - newHttpBatchRpcResponse, newHttpBatchRpcSession, newWorkersWebSocketRpcResponse, newWorkersWebSocketRpcSession, newWebSocketRpcSession, newWorkersRpcResponse, RpcSession, processRpc, RpcError, RpcProtocolError (plus type exports: RpcRequestFn, RpcFetchOptions, RpcClientOptions, RpcTransport, RpcSessionOptions, RpcHandlerOptions, RpcProtocolErrorCode, PromisifyMethods, NotifyMethods, JsonRpcParams, JsonRpcRequest, JsonRpcResponse, JsonRpcSuccessResponse, JsonRpcErrorResponse)
 
 ## Conventions
 
@@ -47,7 +47,7 @@ Single public entry point via index.ts:
 - Supports both by-position params (arrays, spread to handler) and by-name params (objects, passed as single argument) per JSON-RPC 2.0
 - Single entry point via index.ts -- consumers import from @jmorrell/jsonrpc
 - core.ts is internal; public API re-exports what consumers need from it
-- Notifications (requests without `id`) execute server-side and produce no response (`null` / HTTP `204`)
+- Notifications (requests without `id`) execute server-side and produce no response (`null` / HTTP `204`), and clients send them via `client.notify` (HTTP) and `session.notify` (WebSocket / `RpcSession`)
 
 ## Module Dependency Rules
 

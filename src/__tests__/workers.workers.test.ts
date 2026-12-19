@@ -156,6 +156,30 @@ describe("Workers runtime integration tests", () => {
       expect(response.status).toBe(204);
     });
 
+    it("should send HTTP notifications via client.notify against Workers 204 response", async () => {
+      const client = newHttpBatchRpcSession<{
+        add(a: number, b: number): number;
+        echo(...args: unknown[]): unknown[];
+      }>({
+        transport: async (body: string) => {
+          const response = await SELF.fetch("http://localhost/rpc", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body,
+          });
+          return response.text();
+        },
+      });
+
+      // Notification-only batch (204 No Content)
+      client.notify.echo("only-notify");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      // Mixed batch (notification + request)
+      client.notify.echo("with-request");
+      expect(await client.add(10, 5)).toBe(15);
+    });
+
     it("should include CORS header on POST response", async () => {
       const response = await SELF.fetch("http://localhost/rpc", {
         method: "POST",
@@ -304,6 +328,47 @@ describe("Workers runtime integration tests", () => {
       expect(result).toBe(50);
 
       client.close();
+    });
+
+    it("should send bidirectional notifications via session.notify over WebSocket", async () => {
+      const receivedEvents: Array<string> = [];
+      let resolveEvent!: (msg: string) => void;
+      const eventReceived = new Promise<string>((resolve) => {
+        resolveEvent = resolve;
+      });
+
+      const serverService = {
+        triggerPush(msg: string) {
+          server.notify.onEvent(msg);
+          return "pushed";
+        },
+      };
+      const clientService = {
+        onEvent(msg: string) {
+          receivedEvents.push(msg);
+          resolveEvent(msg);
+        },
+      };
+
+      const { response, session: server } = newWorkersWebSocketRpcSession<
+        typeof clientService,
+        typeof serverService
+      >(new Request("http://localhost/rpc", { headers: { Upgrade: "websocket" } }), serverService);
+
+      const socket = response.webSocket!;
+      socket.accept();
+      using client = newWebSocketRpcSession<typeof serverService, typeof clientService>(
+        socket,
+        clientService,
+      );
+
+      try {
+        expect(await client.remote.triggerPush("hello-push")).toBe("pushed");
+        expect(await eventReceived).toBe("hello-push");
+        expect(receivedEvents).toEqual(["hello-push"]);
+      } finally {
+        server.close();
+      }
     });
   });
 

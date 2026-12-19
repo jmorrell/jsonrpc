@@ -191,6 +191,121 @@ describe("newHttpBatchRpcSession batching", () => {
   });
 });
 
+// --- Client notification tests ---
+
+describe("newHttpBatchRpcSession notifications", () => {
+  it("sends a single notification without id and handles 204 empty response", async () => {
+    const events: string[] = [];
+    const sentBodies: string[] = [];
+    const svc = {
+      log(msg: string) {
+        events.push(msg);
+      },
+    };
+    const transport: RpcRequestFn = vi.fn(async (body: string) => {
+      sentBodies.push(body);
+      const res = await newHttpBatchRpcResponse(
+        new Request("http://localhost/rpc", { method: "POST", body }),
+        svc,
+      );
+      expect(res.status).toBe(204);
+      return res.text();
+    });
+
+    const client = newHttpBatchRpcSession<typeof svc>({ transport });
+    const ret = client.notify.log("hello");
+    expect(ret).toBeUndefined();
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(sentBodies).toHaveLength(1);
+    const parsed = JSON.parse(sentBodies[0]);
+    expect(Array.isArray(parsed)).toBe(false);
+    expect(parsed).toEqual({ jsonrpc: "2.0", method: "log", params: ["hello"] });
+    expect("id" in parsed).toBe(false);
+    expect(events).toEqual(["hello"]);
+  });
+
+  it("batches multiple notifications in the same tick and accepts empty 204", async () => {
+    const events: string[] = [];
+    const sentBodies: string[] = [];
+    const svc = {
+      log(msg: string) {
+        events.push(msg);
+      },
+    };
+    const transport: RpcRequestFn = vi.fn(async (body: string) => {
+      sentBodies.push(body);
+      const res = await newHttpBatchRpcResponse(
+        new Request("http://localhost/rpc", { method: "POST", body }),
+        svc,
+      );
+      expect(res.status).toBe(204);
+      return res.text();
+    });
+
+    const client = newHttpBatchRpcSession<typeof svc>({ transport });
+    client.notify.log("first");
+    client.notify.log("second");
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(sentBodies).toHaveLength(1);
+    expect(JSON.parse(sentBodies[0])).toEqual([
+      { jsonrpc: "2.0", method: "log", params: ["first"] },
+      { jsonrpc: "2.0", method: "log", params: ["second"] },
+    ]);
+    expect(events).toEqual(["first", "second"]);
+  });
+
+  it("batches notifications alongside normal requests and resolves requests cleanly", async () => {
+    const events: string[] = [];
+    const sentBodies: string[] = [];
+    const svc = {
+      add(a: number, b: number) {
+        return a + b;
+      },
+      log(msg: string) {
+        events.push(msg);
+      },
+    };
+    const transport: RpcRequestFn = vi.fn(async (body: string) => {
+      sentBodies.push(body);
+      const res = await newHttpBatchRpcResponse(
+        new Request("http://localhost/rpc", { method: "POST", body }),
+        svc,
+      );
+      expect(res.status).toBe(200);
+      return res.text();
+    });
+
+    const client = newHttpBatchRpcSession<typeof svc>({ transport });
+    client.notify.log("before");
+    const sumPromise = client.add(2, 3);
+    client.notify.log("after");
+
+    expect(await sumPromise).toBe(5);
+    expect(sentBodies).toHaveLength(1);
+    expect(JSON.parse(sentBodies[0])).toEqual([
+      { jsonrpc: "2.0", method: "log", params: ["before"] },
+      { jsonrpc: "2.0", id: 1, method: "add", params: [2, 3] },
+      { jsonrpc: "2.0", method: "log", params: ["after"] },
+    ]);
+    expect(events).toEqual(["before", "after"]);
+  });
+
+  it("does not produce unhandled rejections when a notification-only transport fails", async () => {
+    const transport: RpcRequestFn = vi.fn(async () => {
+      throw new Error("network down");
+    });
+    const client = newHttpBatchRpcSession<{ ping(): void }>({ transport });
+
+    expect(() => client.notify.ping()).not.toThrow();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+});
+
 // --- Symbol.dispose tests ---
 
 describe("newHttpBatchRpcSession Symbol.dispose", () => {

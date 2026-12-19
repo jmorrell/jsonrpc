@@ -21,6 +21,7 @@ export type {
   RpcProtocolErrorCode,
   RpcHandlerOptions,
   PromisifyMethods,
+  NotifyMethods,
   JsonRpcParams,
   JsonRpcRequest,
   JsonRpcResponse,

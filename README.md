@@ -105,7 +105,7 @@ export default {
 This library implements the [JSON-RPC 2.0 Specification](https://www.jsonrpc.org/specification), including:
 
 - **Positional and named parameters** — array `params` are spread as positional arguments (`method(...params)`), while object `params` are passed as a single object argument (`method(params)`). That means a TypeScript method like `example({ a, b }: { a: string; b: string })` works seamlessly whether called from the typed proxy (`params: [{ a, b }]`) or by a standard JSON-RPC / MCP client using named parameters (`params: { a, b }`).
-- **Notifications** — requests without an `id` execute the target method on the server and produce no response (`processRpc` returns `null`, HTTP returns `204 No Content`, WebSocket sends nothing). Any handler errors on notifications are reported to `onError` (`HANDLER_ERROR`) without sending an error response.
+- **Notifications** — requests without an `id` execute the target method on the server and produce no response (`processRpc` returns `null`, HTTP returns `204 No Content`, WebSocket sends nothing). Any handler errors on notifications are reported to `onError` (`HANDLER_ERROR`) without sending an error response. Clients can send fire-and-forget notifications with `client.notify.<method>(...)` (HTTP) and `session.notify.<method>(...)` (WebSocket).
 - **Batches** — mixed batches of requests and notifications execute concurrently, returning only responses for non-notification requests (or `null` / `204` if all items are notifications).
 
 ## HTTP client API
@@ -124,6 +124,15 @@ const [sum, difference, product] = await Promise.all([
 ```
 
 Batching uses `setTimeout(0)` -- all synchronous calls and microtasks (`.then()`, `queueMicrotask`) within the same turn are included.
+
+### Notifications
+
+Use `client.notify` to send fire-and-forget JSON-RPC notifications (no `id`, no response expected). Notifications batch alongside normal calls in the same event loop turn:
+
+```ts
+client.notify.logEvent("page_view");
+const result = await client.add(1, 2);
+```
 
 ### Custom headers
 
@@ -186,8 +195,8 @@ export default {
       service,
     );
 
-    // Push events to the client.
-    session.remote.onEvent({ message: "hello" });
+    // Push events to the client (fire-and-forget notification, no reply expected).
+    session.notify.onEvent({ message: "hello" });
 
     // Clean up when the client disconnects.
     session.onClose(() => {
