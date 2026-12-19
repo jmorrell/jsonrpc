@@ -1,40 +1,43 @@
 import { describe, it, expect } from "vitest";
 import { SELF } from "cloudflare:test";
 import {
+  createRpcHandler,
+  method,
   newHttpBatchRpcResponse,
   newHttpBatchRpcSession,
-  newWorkersWebSocketRpcResponse,
-  newWorkersWebSocketRpcSession,
   newWebSocketRpcSession,
   newWorkersRpcResponse,
+  newWorkersWebSocketRpcResponse,
+  newWorkersWebSocketRpcSession,
+  notification,
+  processRpc,
+  processSingleRequest,
   RpcError,
   RpcProtocolError,
 } from "../index.js";
 
+const add = method<[number, number], number>("add");
+const log = notification<{ event: string }>("log");
+const getMultiplier = method<void, number>("getMultiplier");
+const addWithClientMultiplier = method<[number, number], number>("addWithClientMultiplier");
+const triggerPush = method<{ msg: string }, string>("triggerPush");
+const onEvent = notification<{ msg: string }>("onEvent");
+const fail = method<void, never>("fail");
+
 describe("All exports resolve from entry point", () => {
   it("should export all required symbols with correct types", () => {
-    // newHttpBatchRpcResponse (function)
+    expect(typeof method).toBe("function");
+    expect(typeof notification).toBe("function");
+    expect(typeof createRpcHandler).toBe("function");
+    expect(typeof processRpc).toBe("function");
+    expect(typeof processSingleRequest).toBe("function");
     expect(typeof newHttpBatchRpcResponse).toBe("function");
-
-    // newHttpBatchRpcSession (function)
     expect(typeof newHttpBatchRpcSession).toBe("function");
-
-    // newWorkersWebSocketRpcResponse (function)
     expect(typeof newWorkersWebSocketRpcResponse).toBe("function");
-
-    // newWorkersWebSocketRpcSession (function)
     expect(typeof newWorkersWebSocketRpcSession).toBe("function");
-
-    // newWebSocketRpcSession (function)
     expect(typeof newWebSocketRpcSession).toBe("function");
-
-    // newWorkersRpcResponse (function)
     expect(typeof newWorkersRpcResponse).toBe("function");
-
-    // RpcError (class/constructor)
     expect(typeof RpcError).toBe("function");
-
-    // RpcProtocolError (class/constructor)
     expect(typeof RpcProtocolError).toBe("function");
   });
 
@@ -45,11 +48,12 @@ describe("All exports resolve from entry point", () => {
     expect(error.code).toBe(-32600);
   });
 
-  it("should instantiate RpcProtocolError with code and message", () => {
-    const error = new RpcProtocolError("PARSE_ERROR", "protocol error");
+  it("should instantiate RpcProtocolError with code, message, and optional method", () => {
+    const error = new RpcProtocolError("PARSE_ERROR", "protocol error", { method: "add" });
     expect(error).toBeInstanceOf(RpcProtocolError);
     expect(error.message).toBe("protocol error");
     expect(error.code).toBe("PARSE_ERROR");
+    expect(error.method).toBe("add");
   });
 });
 
@@ -69,13 +73,7 @@ describe("Workers runtime integration tests", () => {
 
       expect(response.status).toBe(200);
       expect(response.headers.get("Content-Type")).toBe("application/json");
-
-      const data = await response.json();
-      expect(data).toEqual({
-        jsonrpc: "2.0",
-        id: 1,
-        result: 5,
-      });
+      expect(await response.json()).toEqual({ jsonrpc: "2.0", id: 1, result: 5 });
     });
 
     it("should handle batch auto-batching with multiple requests", async () => {
@@ -85,22 +83,17 @@ describe("Workers runtime integration tests", () => {
         body: JSON.stringify([
           { jsonrpc: "2.0", id: 1, method: "add", params: [1, 2] },
           { jsonrpc: "2.0", id: 2, method: "add", params: [3, 4] },
-          { jsonrpc: "2.0", id: 3, method: "greet", params: ["World"] },
+          { jsonrpc: "2.0", id: 3, method: "greet", params: { name: "World" } },
         ]),
       });
 
       expect(response.status).toBe(200);
-
-      const data = (await response.json()) as any; // Response.json() returns unknown
-      expect(Array.isArray(data)).toBe(true);
-      expect(data).toHaveLength(3);
-      expect(data[0]).toEqual({ jsonrpc: "2.0", id: 1, result: 3 });
-      expect(data[1]).toEqual({ jsonrpc: "2.0", id: 2, result: 7 });
-      expect(data[2]).toEqual({
-        jsonrpc: "2.0",
-        id: 3,
-        result: "Hello, World!",
-      });
+      const data = await response.json();
+      expect(data).toEqual([
+        { jsonrpc: "2.0", id: 1, result: 3 },
+        { jsonrpc: "2.0", id: 2, result: 7 },
+        { jsonrpc: "2.0", id: 3, result: "Hello, World!" },
+      ]);
     });
 
     it("should propagate error for unknown method", async () => {
@@ -116,10 +109,7 @@ describe("Workers runtime integration tests", () => {
       });
 
       expect(response.status).toBe(200);
-
-      const data = (await response.json()) as any; // Response.json() returns unknown
-      expect(data.error).toBeDefined();
-      expect(data.error.code).toBe(-32601); // Method not found
+      expect(await response.json()).toMatchObject({ error: { code: -32601 } });
     });
 
     it("should handle named params over HTTP in Workers", async () => {
@@ -138,7 +128,7 @@ describe("Workers runtime integration tests", () => {
       expect(await response.json()).toEqual({
         jsonrpc: "2.0",
         id: 1,
-        result: [{ greeting: "hello", count: 2 }],
+        result: { greeting: "hello", count: 2 },
       });
     });
 
@@ -148,7 +138,7 @@ describe("Workers runtime integration tests", () => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           jsonrpc: "2.0",
-          method: "echo",
+          method: "log",
           params: { event: "ping" },
         }),
       });
@@ -157,10 +147,7 @@ describe("Workers runtime integration tests", () => {
     });
 
     it("should send HTTP notifications via client.notify against Workers 204 response", async () => {
-      const client = newHttpBatchRpcSession<{
-        add(a: number, b: number): number;
-        echo(...args: unknown[]): unknown[];
-      }>({
+      const client = newHttpBatchRpcSession({
         transport: async (body: string) => {
           const response = await SELF.fetch("http://localhost/rpc", {
             method: "POST",
@@ -172,12 +159,12 @@ describe("Workers runtime integration tests", () => {
       });
 
       // Notification-only batch (204 No Content)
-      client.notify.echo("only-notify");
+      client.notify(log, { event: "only-notify" });
       await new Promise((resolve) => setTimeout(resolve, 10));
 
       // Mixed batch (notification + request)
-      client.notify.echo("with-request");
-      expect(await client.add(10, 5)).toBe(15);
+      client.notify(log, { event: "with-request" });
+      expect(await client.call(add, [10, 5])).toBe(15);
     });
 
     it("should include CORS header on POST response", async () => {
@@ -195,21 +182,9 @@ describe("Workers runtime integration tests", () => {
       expect(response.headers.get("Access-Control-Allow-Origin")).toBe("*");
     });
 
-    it("should return 400 for GET request (non-POST)", async () => {
-      const response = await SELF.fetch("http://localhost/rpc", {
-        method: "GET",
-      });
-
-      expect(response.status).toBe(400);
-    });
-
-    it("should not return 405 for non-POST (dispatcher returns 400)", async () => {
-      const response = await SELF.fetch("http://localhost/rpc", {
-        method: "DELETE",
-      });
-
-      expect(response.status).toBe(400);
-      // Note: dispatcher returns 400, not 405 (405 comes from newHttpBatchRpcResponse directly)
+    it("should return 400 for non-POST requests", async () => {
+      expect((await SELF.fetch("http://localhost/rpc", { method: "GET" })).status).toBe(400);
+      expect((await SELF.fetch("http://localhost/rpc", { method: "DELETE" })).status).toBe(400);
     });
   });
 
@@ -236,9 +211,7 @@ describe("Workers runtime integration tests", () => {
     it("should upgrade WebSocket connection with 101 response", async () => {
       const response = await SELF.fetch("http://localhost/rpc", {
         method: "GET",
-        headers: {
-          Upgrade: "websocket",
-        },
+        headers: { Upgrade: "websocket" },
       });
 
       expect(response.status).toBe(101);
@@ -247,87 +220,34 @@ describe("Workers runtime integration tests", () => {
     it("should handle WebSocket RPC round-trip", async () => {
       const response = await SELF.fetch("http://localhost/rpc", {
         method: "GET",
-        headers: {
-          Upgrade: "websocket",
-        },
+        headers: { Upgrade: "websocket" },
       });
 
       expect(response.status).toBe(101);
-
-      // Get the client WebSocket from response
       const ws = response.webSocket;
-      expect(ws).toBeDefined();
-
-      if (!ws) {
-        throw new Error("WebSocket not available in response");
-      }
-
+      if (!ws) throw new Error("WebSocket not available in response");
       ws.accept();
 
-      // Send a JSON-RPC request
-      const rpcRequest = JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "add",
-        params: [5, 3],
-      });
-
-      ws.send(rpcRequest);
-
-      // Listen for response with timeout
-      const responsePromise = new Promise<string>((resolve, reject) => {
-        const timeout = setTimeout(() => reject(new Error("WebSocket response timeout")), 5000);
-
-        const messageHandler = (event: Event) => {
-          if (event instanceof MessageEvent) {
-            clearTimeout(timeout);
-            ws.removeEventListener("message", messageHandler);
-            resolve(event.data);
-          }
-        };
-
-        ws.addEventListener("message", messageHandler);
-      });
-
-      const responseData = await responsePromise;
-      const parsed = JSON.parse(responseData);
-
-      expect(parsed).toEqual({
-        jsonrpc: "2.0",
-        id: 1,
-        result: 8,
-      });
-
-      ws.close();
+      using client = newWebSocketRpcSession(ws);
+      expect(await client.call(add, [5, 3])).toBe(8);
     });
 
     it("should support bidirectional communication over WebSocket", async () => {
       const response = await SELF.fetch("http://localhost/bidirectional", {
         method: "GET",
-        headers: {
-          Upgrade: "websocket",
-        },
+        headers: { Upgrade: "websocket" },
       });
 
       const ws = response.webSocket;
       if (!ws) throw new Error("WebSocket not available");
       ws.accept();
 
-      // Create client session with a local function the server can call back
-      const client = newWebSocketRpcSession<
-        { addWithClientMultiplier(a: number, b: number): number },
-        { getMultiplier(): number }
-      >(ws, {
-        getMultiplier: () => 10,
-      });
+      using client = newWebSocketRpcSession(
+        ws,
+        createRpcHandler({ getMultiplier }, { getMultiplier: () => 10 }),
+      );
 
-      // Client calls server, server calls client.getMultiplier() mid-request
-      const result = await client.remote.addWithClientMultiplier(2, 3);
-
-      // (2 + 3) * 10 = 50
-      expect(result).toBe(50);
-
-      client.close();
+      expect(await client.call(addWithClientMultiplier, [2, 3])).toBe(50);
     });
 
     it("should send bidirectional notifications via session.notify over WebSocket", async () => {
@@ -337,92 +257,76 @@ describe("Workers runtime integration tests", () => {
         resolveEvent = resolve;
       });
 
-      const serverService = {
-        triggerPush(msg: string) {
-          server.notify.onEvent(msg);
-          return "pushed";
-        },
-      };
-      const clientService = {
-        onEvent(msg: string) {
-          receivedEvents.push(msg);
-          resolveEvent(msg);
-        },
-      };
+      const clientApi = { onEvent };
+      const serverApi = { triggerPush };
 
-      const { response, session: server } = newWorkersWebSocketRpcSession<
-        typeof clientService,
-        typeof serverService
-      >(new Request("http://localhost/rpc", { headers: { Upgrade: "websocket" } }), serverService);
+      const upgrade = newWorkersWebSocketRpcSession<typeof clientApi>(
+        new Request("http://localhost/rpc", { headers: { Upgrade: "websocket" } }),
+        (server) =>
+          createRpcHandler(serverApi, {
+            triggerPush: ({ msg }) => {
+              server.notify(onEvent, { msg });
+              return "pushed";
+            },
+          }),
+      );
+      if (!upgrade.ok) throw new Error("Expected upgrade");
 
-      const socket = response.webSocket!;
+      const socket = upgrade.response.webSocket!;
       socket.accept();
-      using client = newWebSocketRpcSession<typeof serverService, typeof clientService>(
+      using client = newWebSocketRpcSession<typeof serverApi>(
         socket,
-        clientService,
+        createRpcHandler(clientApi, {
+          onEvent: ({ msg }) => {
+            receivedEvents.push(msg);
+            resolveEvent(msg);
+          },
+        }),
       );
 
       try {
-        expect(await client.remote.triggerPush("hello-push")).toBe("pushed");
+        expect(await client.call(triggerPush, { msg: "hello-push" })).toBe("pushed");
         expect(await eventReceived).toBe("hello-push");
         expect(receivedEvents).toEqual(["hello-push"]);
       } finally {
-        server.close();
+        upgrade.session.close();
       }
     });
   });
 
   describe("WebSocket session lifecycle", () => {
-    function createWebSocketSession<T extends object>() {
-      return SELF.fetch("http://localhost/rpc", {
+    async function createWebSocketSession() {
+      const response = await SELF.fetch("http://localhost/rpc", {
         method: "GET",
         headers: { Upgrade: "websocket" },
-      }).then((response) => {
-        const ws = response.webSocket;
-        if (!ws) throw new Error("WebSocket not available");
-        ws.accept();
-        return newWebSocketRpcSession<T>(ws);
       });
+      const ws = response.webSocket;
+      if (!ws) throw new Error("WebSocket not available");
+      ws.accept();
+      return newWebSocketRpcSession(ws);
     }
 
-    it("should have Symbol.dispose property", async () => {
-      const session = await createWebSocketSession<{ add(a: number, b: number): number }>();
-      expect(typeof session[Symbol.dispose]).toBe("function");
-      session.close();
-    });
-
     it("should close session via Symbol.dispose", async () => {
-      const session = await createWebSocketSession<{ add(a: number, b: number): number }>();
+      const session = await createWebSocketSession();
+      expect(typeof session[Symbol.dispose]).toBe("function");
+      expect(await session.call(add, [1, 2])).toBe(3);
 
-      // Verify session works
-      const result = await session.remote.add(1, 2);
-      expect(result).toBe(3);
-
-      // Dispose
       session[Symbol.dispose]();
-
-      // Session should be closed
-      await expect(session.remote.add(1, 2)).rejects.toThrow();
+      await expect(session.call(add, [1, 2])).rejects.toThrow();
     });
 
     it("should close session via close()", async () => {
-      const session = await createWebSocketSession<{ add(a: number, b: number): number }>();
-
-      // Verify session works
-      const result = await session.remote.add(1, 2);
-      expect(result).toBe(3);
+      const session = await createWebSocketSession();
+      expect(await session.call(add, [1, 2])).toBe(3);
 
       session.close();
-
-      // Session should be closed
-      await expect(session.remote.add(1, 2)).rejects.toThrow();
+      await expect(session.call(add, [1, 2])).rejects.toThrow();
     });
   });
 
   describe("Symbol.dispose in Workers runtime", () => {
-    it("should have Symbol.dispose as a function on HTTP batch proxy", async () => {
+    it("should have Symbol.dispose as a function on HTTP batch client", () => {
       const session = newHttpBatchRpcSession({
-        url: "http://localhost:8000",
         transport: async (body: string) => {
           const response = await SELF.fetch("http://localhost/rpc", {
             method: "POST",
@@ -433,10 +337,7 @@ describe("Workers runtime integration tests", () => {
         },
       });
 
-      // Verify Symbol.dispose is a function on the proxy
       expect(typeof session[Symbol.dispose]).toBe("function");
-
-      // Clean up
       session[Symbol.dispose]();
     });
   });
@@ -444,51 +345,57 @@ describe("Workers runtime integration tests", () => {
 
 describe("WebSocket public handler errors", () => {
   it("applies each peer's serializer to incoming calls without requiring onError", async () => {
-    const serverService = {
-      fail() {
-        throw new Error("private server detail");
-      },
-    };
-    const clientService = {
-      fail() {
-        throw new Error("private client detail");
-      },
-    };
-    const { response, session: server } = newWorkersWebSocketRpcSession<
-      typeof clientService,
-      typeof serverService
-    >(new Request("http://localhost/rpc", { headers: { Upgrade: "websocket" } }), serverService, {
-      serializeError: (_error, method) => ({
-        code: -32603,
-        message: `Server could not complete ${method}`,
-      }),
-    });
-    const socket = response.webSocket!;
-    socket.accept();
-    using client = newWebSocketRpcSession<typeof serverService, typeof clientService>(
-      socket,
-      clientService,
+    const serverHandler = createRpcHandler(
+      { fail },
       {
-        serializeError: (_error, method) => ({
-          code: -32001,
-          message: `Client could not complete ${method}`,
-          data: { retry: false },
+        fail: () => {
+          throw new Error("private server detail");
+        },
+      },
+    );
+    const clientHandler = createRpcHandler(
+      { fail },
+      {
+        fail: () => {
+          throw new Error("private client detail");
+        },
+      },
+    );
+
+    const upgrade = newWorkersWebSocketRpcSession(
+      new Request("http://localhost/rpc", { headers: { Upgrade: "websocket" } }),
+      serverHandler,
+      {
+        serializeError: (_error, methodName) => ({
+          code: -32603,
+          message: `Server could not complete ${methodName}`,
         }),
       },
     );
+    if (!upgrade.ok) throw new Error("Expected upgrade");
+
+    const socket = upgrade.response.webSocket!;
+    socket.accept();
+    using client = newWebSocketRpcSession(socket, clientHandler, {
+      serializeError: (_error, methodName) => ({
+        code: -32001,
+        message: `Client could not complete ${methodName}`,
+        data: { retry: false },
+      }),
+    });
     try {
-      await expect(client.remote.fail()).rejects.toMatchObject({
+      await expect(client.call(fail)).rejects.toMatchObject({
         code: -32603,
         message: "Server could not complete fail",
         data: undefined,
       });
-      await expect(server.remote.fail()).rejects.toMatchObject({
+      await expect(upgrade.session.call(fail)).rejects.toMatchObject({
         code: -32001,
         message: "Client could not complete fail",
         data: { retry: false },
       });
     } finally {
-      server.close();
+      upgrade.session.close();
     }
   });
 });

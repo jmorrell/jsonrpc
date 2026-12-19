@@ -1,32 +1,36 @@
 import { describe, it, expect, vi } from "vitest";
-import { processRpc } from "../core.js";
+import { createRpcHandler, method, notification, processRpc } from "../core.js";
 import type { JsonRpcResponse } from "../core.js";
 import { newHttpBatchRpcResponse } from "../http-batch.js";
 
 // Service for spec compliance tests
-const service = {
-  subtract(a: number | { minuend: number; subtrahend: number }, b?: number) {
-    if (typeof a === "object" && a !== null) {
-      return a.minuend - a.subtrahend;
-    }
-    return a - (b ?? 0);
-  },
-  update(..._args: any[]) {
-    // no return
-  },
-  sum(...args: number[]) {
-    return args.reduce((a, b) => a + b, 0);
-  },
-  get_data() {
-    return ["hello", 5];
-  },
-  notify_hello(_x: number) {
-    // notification handler
-  },
-  notify_sum(..._args: number[]) {
-    // notification handler
-  },
+const subtract = method<[number, number] | { minuend: number; subtrahend: number }, number>(
+  "subtract",
+);
+const update = notification<unknown[]>("update");
+const sum = method<number[], number>("sum");
+const getData = method<void, [string, number]>("get_data");
+const notifyHello = notification<[number]>("notify_hello");
+const notifySum = notification<number[]>("notify_sum");
+
+const contract = {
+  subtract,
+  update,
+  sum,
+  get_data: getData,
+  notify_hello: notifyHello,
+  notify_sum: notifySum,
 };
+
+const service = createRpcHandler(contract, {
+  subtract: (params) =>
+    Array.isArray(params) ? params[0] - params[1] : params.minuend - params.subtrahend,
+  update: () => {},
+  sum: (args) => args.reduce((a, b) => a + b, 0),
+  get_data: () => ["hello", 5],
+  notify_hello: () => {},
+  notify_sum: () => {},
+});
 
 describe("spec compliance: error codes", () => {
   it("-32700 Parse error (via newHttpBatchRpcResponse)", async () => {
@@ -35,7 +39,7 @@ describe("spec compliance: error codes", () => {
       body: '{"jsonrpc": "2.0", "method": "foobar, "id": "1"}',
     });
     const res = await newHttpBatchRpcResponse(req, service);
-    const json = (await res.json()) as any; // Response.json() returns unknown
+    const json = (await res.json()) as any;
     expect(json.error.code).toBe(-32700);
     expect(json.error.message).toBe("Parse error");
     expect(json.id).toBeNull();
@@ -68,12 +72,16 @@ describe("spec compliance: error codes", () => {
     });
   });
 
-  it("-32603 Internal error: handler throws non-Error", async () => {
-    const svc = {
-      broken() {
-        throw "just a string";
+  it("handler throws non-Error returns -32000", async () => {
+    const broken = method("broken");
+    const svc = createRpcHandler(
+      { broken },
+      {
+        broken: () => {
+          throw "just a string";
+        },
       },
-    };
+    );
     const result = await processRpc({ jsonrpc: "2.0", method: "broken", id: 1 }, svc);
     expect(result).toMatchObject({
       jsonrpc: "2.0",
@@ -129,7 +137,6 @@ describe("spec compliance: ID types", () => {
 });
 
 describe("spec examples", () => {
-  // From spec: rpc call with positional parameters
   it("subtract(42, 23) → 19", async () => {
     const result = await processRpc(
       { jsonrpc: "2.0", method: "subtract", params: [42, 23], id: 1 },
@@ -146,7 +153,6 @@ describe("spec examples", () => {
     expect(result).toEqual({ jsonrpc: "2.0", result: -19, id: 2 });
   });
 
-  // From spec: rpc call with named parameters
   it("subtract with named params → 19 regardless of key order", async () => {
     const r1 = await processRpc(
       { jsonrpc: "2.0", method: "subtract", params: { subtrahend: 23, minuend: 42 }, id: 3 },
@@ -161,15 +167,15 @@ describe("spec examples", () => {
     expect(r2).toEqual({ jsonrpc: "2.0", result: 19, id: 4 });
   });
 
-  // Notification
   it("notification: executes handler and returns no response", async () => {
-    const update = vi.fn();
+    const updateFn = vi.fn();
+    const svc = createRpcHandler({ update }, { update: updateFn });
     const result = await processRpc(
       { jsonrpc: "2.0", method: "update", params: [1, 2, 3, 4, 5] },
-      { ...service, update },
+      svc,
     );
     expect(result).toBeNull();
-    expect(update).toHaveBeenCalledWith(1, 2, 3, 4, 5);
+    expect(updateFn).toHaveBeenCalledWith([1, 2, 3, 4, 5]);
   });
 
   it("notification: method not found still returns null", async () => {
@@ -177,7 +183,6 @@ describe("spec examples", () => {
     expect(result).toBeNull();
   });
 
-  // Non-existent method
   it("non-existent method → -32601", async () => {
     const result = await processRpc({ jsonrpc: "2.0", method: "foobar", id: "1" }, service);
     expect(result).toEqual({
@@ -187,9 +192,17 @@ describe("spec examples", () => {
     });
   });
 
-  // Batch examples from spec Section 7
   it("batch: spec example", async () => {
-    const notifyHello = vi.fn();
+    const notifyHelloFn = vi.fn();
+    const svc = createRpcHandler(contract, {
+      subtract: (params) =>
+        Array.isArray(params) ? params[0] - params[1] : params.minuend - params.subtrahend,
+      update: () => {},
+      sum: (args) => args.reduce((a, b) => a + b, 0),
+      get_data: () => ["hello", 5],
+      notify_hello: notifyHelloFn,
+      notify_sum: () => {},
+    });
     const result = await processRpc(
       [
         { jsonrpc: "2.0", method: "sum", params: [1, 2, 4], id: "1" },
@@ -199,44 +212,26 @@ describe("spec examples", () => {
         { jsonrpc: "2.0", method: "foo.get", params: { name: "myself" }, id: "5" },
         { jsonrpc: "2.0", method: "get_data", id: "9" },
       ],
-      { ...service, notify_hello: notifyHello },
+      svc,
     );
     expect(Array.isArray(result)).toBe(true);
     const arr = result as JsonRpcResponse[];
-    // Should have 5 responses (notification produces none)
     expect(arr).toHaveLength(5);
-    expect(notifyHello).toHaveBeenCalledOnce();
-    expect(notifyHello).toHaveBeenCalledWith(7);
+    expect(notifyHelloFn).toHaveBeenCalledOnce();
+    expect(notifyHelloFn).toHaveBeenCalledWith([7]);
 
-    // sum(1,2,4) = 7
-    expect(arr.find((r) => r.id === "1")).toEqual({
-      jsonrpc: "2.0",
-      result: 7,
-      id: "1",
-    });
-
-    // subtract(42,23) = 19
-    expect(arr.find((r) => r.id === "2")).toEqual({
-      jsonrpc: "2.0",
-      result: 19,
-      id: "2",
-    });
-
-    // {foo: "boo"} → Invalid Request
+    expect(arr.find((r) => r.id === "1")).toEqual({ jsonrpc: "2.0", result: 7, id: "1" });
+    expect(arr.find((r) => r.id === "2")).toEqual({ jsonrpc: "2.0", result: 19, id: "2" });
     expect(arr.find((r) => r.id === null)).toEqual({
       jsonrpc: "2.0",
       error: { code: -32600, message: "Invalid Request" },
       id: null,
     });
-
-    // foo.get with named params → Method not found (not Invalid Request)
     expect(arr.find((r) => r.id === "5")).toEqual({
       jsonrpc: "2.0",
       error: { code: -32601, message: "Method not found" },
       id: "5",
     });
-
-    // get_data → ["hello", 5]
     expect(arr.find((r) => r.id === "9")).toEqual({
       jsonrpc: "2.0",
       result: ["hello", 5],
@@ -245,17 +240,21 @@ describe("spec examples", () => {
   });
 
   it("batch: all notifications → executes all and returns no response", async () => {
-    const notifySum = vi.fn();
-    const notifyHello = vi.fn();
+    const notifySumFn = vi.fn();
+    const notifyHelloFn = vi.fn();
+    const svc = createRpcHandler(
+      { notify_sum: notifySum, notify_hello: notifyHello },
+      { notify_sum: notifySumFn, notify_hello: notifyHelloFn },
+    );
     const result = await processRpc(
       [
         { jsonrpc: "2.0", method: "notify_sum", params: [1, 2, 4] },
         { jsonrpc: "2.0", method: "notify_hello", params: [7] },
       ],
-      { ...service, notify_sum: notifySum, notify_hello: notifyHello },
+      svc,
     );
     expect(result).toBeNull();
-    expect(notifySum).toHaveBeenCalledWith(1, 2, 4);
-    expect(notifyHello).toHaveBeenCalledWith(7);
+    expect(notifySumFn).toHaveBeenCalledWith([1, 2, 4]);
+    expect(notifyHelloFn).toHaveBeenCalledWith([7]);
   });
 });

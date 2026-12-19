@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
-import { newHttpBatchRpcSession, newHttpBatchRpcResponse, RpcError } from "../http-batch.js";
+import { createRpcHandler, method, notification, RpcError, RpcProtocolError } from "../core.js";
+import { newHttpBatchRpcResponse, newHttpBatchRpcSession } from "../http-batch.js";
 import type { RpcRequestFn } from "../http-batch.js";
 
 // --- Helpers ---
@@ -29,37 +30,37 @@ function mockTransport(): { transport: RpcRequestFn; calls: string[] } {
   return { transport, calls };
 }
 
-const service = {
-  add(a: number, b: number) {
-    return a + b;
-  },
-};
+const add = method<[number, number], number>("add");
+const sub = method<[number, number], number>("sub");
+const ok = method<void, string>("ok");
+const fail = method<void, string>("fail");
+const a = method<void, string>("a");
+const b = method<void, string>("b");
+const log = notification<{ msg: string }>("log");
+const ping = notification("ping");
+
+const service = createRpcHandler({ add }, { add: ([x, y]) => x + y });
 
 // --- Client batching tests ---
 
 describe("newHttpBatchRpcSession batching", () => {
   it("single call sends single object (not array)", async () => {
     const { transport, calls } = mockTransport();
-    type Svc = { add(a: number, b: number): number };
-    const client = newHttpBatchRpcSession<Svc>({ transport });
-    const result = await client.add(1, 2);
+    const client = newHttpBatchRpcSession({ transport });
+    const result = await client.call(add, [1, 2]);
     expect(result).toBe("result-add");
     expect(calls).toHaveLength(1);
     const sent = JSON.parse(calls[0]);
     expect(Array.isArray(sent)).toBe(false);
-    expect(sent.method).toBe("add");
+    expect(sent).toEqual({ jsonrpc: "2.0", id: 1, method: "add", params: [1, 2] });
   });
 
   it("two synchronous calls produce one batch request", async () => {
     const { transport, calls } = mockTransport();
-    type Svc = {
-      add(a: number, b: number): number;
-      sub(a: number, b: number): number;
-    };
-    const client = newHttpBatchRpcSession<Svc>({ transport });
-    const [a, b] = await Promise.all([client.add(1, 2), client.sub(3, 1)]);
-    expect(a).toBe("result-add");
-    expect(b).toBe("result-sub");
+    const client = newHttpBatchRpcSession({ transport });
+    const [r1, r2] = await Promise.all([client.call(add, [1, 2]), client.call(sub, [3, 1])]);
+    expect(r1).toBe("result-add");
+    expect(r2).toBe("result-sub");
     expect(calls).toHaveLength(1);
     const sent = JSON.parse(calls[0]);
     expect(Array.isArray(sent)).toBe(true);
@@ -68,20 +69,23 @@ describe("newHttpBatchRpcSession batching", () => {
 
   it("two await-separated calls produce two separate requests", async () => {
     const { transport, calls } = mockTransport();
-    type Svc = {
-      add(a: number, b: number): number;
-      sub(a: number, b: number): number;
-    };
-    const client = newHttpBatchRpcSession<Svc>({ transport });
-    await client.add(1, 2);
-    await client.sub(3, 1);
+    const client = newHttpBatchRpcSession({ transport });
+    await client.call(add, [1, 2]);
+    await client.call(sub, [3, 1]);
     expect(calls).toHaveLength(2);
+  });
+
+  it("preserves empty array params on the wire", async () => {
+    const { transport, calls } = mockTransport();
+    const echo = method<unknown[], unknown[]>("echo");
+    const client = newHttpBatchRpcSession({ transport });
+    await client.call(echo, []);
+    expect(JSON.parse(calls[0])).toEqual({ jsonrpc: "2.0", id: 1, method: "echo", params: [] });
   });
 
   it("dispatches correct result to correct promise by ID", async () => {
     const transport: RpcRequestFn = vi.fn(async (body: string) => {
       const req = JSON.parse(body);
-      // Return responses in reverse order
       const responses = [...req].reverse().map((r: any) => ({
         jsonrpc: "2.0",
         id: r.id,
@@ -89,11 +93,10 @@ describe("newHttpBatchRpcSession batching", () => {
       }));
       return JSON.stringify(responses);
     });
-    type Svc = { add(a: number, b: number): number };
-    const client = newHttpBatchRpcSession<Svc>({ transport });
-    const [a, b] = await Promise.all([client.add(1, 2), client.add(10, 20)]);
-    expect(a).toBe(3);
-    expect(b).toBe(30);
+    const client = newHttpBatchRpcSession({ transport });
+    const [r1, r2] = await Promise.all([client.call(add, [1, 2]), client.call(add, [10, 20])]);
+    expect(r1).toBe(3);
+    expect(r2).toBe(30);
   });
 
   it("batch with mixed successes and errors", async () => {
@@ -111,10 +114,9 @@ describe("newHttpBatchRpcSession batching", () => {
       });
       return JSON.stringify(responses);
     });
-    type Svc = { ok(): string; fail(): string };
-    const client = newHttpBatchRpcSession<Svc>({ transport });
-    const pOk = client.ok();
-    const pFail = client.fail();
+    const client = newHttpBatchRpcSession({ transport });
+    const pOk = client.call(ok);
+    const pFail = client.call(fail);
     expect(await pOk).toBe("ok");
     await expect(pFail).rejects.toThrow(RpcError);
     await expect(pFail).rejects.toMatchObject({
@@ -127,10 +129,9 @@ describe("newHttpBatchRpcSession batching", () => {
     const transport: RpcRequestFn = vi.fn(async () => {
       throw new Error("network error");
     });
-    type Svc = { a(): string; b(): string };
-    const client = newHttpBatchRpcSession<Svc>({ transport });
-    const pA = client.a();
-    const pB = client.b();
+    const client = newHttpBatchRpcSession({ transport });
+    const pA = client.call(a);
+    const pB = client.call(b);
     await expect(pA).rejects.toThrow("network error");
     await expect(pB).rejects.toThrow("network error");
   });
@@ -138,13 +139,11 @@ describe("newHttpBatchRpcSession batching", () => {
   it("fewer responses than requests rejects unmatched promises", async () => {
     const transport: RpcRequestFn = vi.fn(async (body: string) => {
       const req = JSON.parse(body);
-      // Only respond to first request
       return JSON.stringify([{ jsonrpc: "2.0", id: req[0].id, result: "ok" }]);
     });
-    type Svc = { a(): string; b(): string };
-    const client = newHttpBatchRpcSession<Svc>({ transport });
-    const pA = client.a();
-    const pB = client.b();
+    const client = newHttpBatchRpcSession({ transport });
+    const pA = client.call(a);
+    const pB = client.call(b);
     expect(await pA).toBe("ok");
     await expect(pB).rejects.toThrow();
   });
@@ -158,20 +157,18 @@ describe("newHttpBatchRpcSession batching", () => {
         { jsonrpc: "2.0", id: req[1].id, result: "also ok" },
       ]);
     });
-    type Svc = { a(): string; b(): string };
-    const client = newHttpBatchRpcSession<Svc>({ transport });
-    const [a, b] = await Promise.all([client.a(), client.b()]);
-    expect(a).toBe("ok");
-    expect(b).toBe("also ok");
+    const client = newHttpBatchRpcSession({ transport });
+    const [r1, r2] = await Promise.all([client.call(a), client.call(b)]);
+    expect(r1).toBe("ok");
+    expect(r2).toBe("also ok");
   });
 
   it("single request with mismatched response ID rejects", async () => {
     const transport: RpcRequestFn = vi.fn(async () => {
       return JSON.stringify({ jsonrpc: "2.0", id: 99999, result: "wrong" });
     });
-    type Svc = { a(): string };
-    const client = newHttpBatchRpcSession<Svc>({ transport });
-    await expect(client.a()).rejects.toThrow();
+    const client = newHttpBatchRpcSession({ transport });
+    await expect(client.call(a)).rejects.toThrow();
   });
 
   it("server returns single error object for batch → all reject", async () => {
@@ -182,12 +179,39 @@ describe("newHttpBatchRpcSession batching", () => {
         error: { code: -32700, message: "Parse error" },
       });
     });
-    type Svc = { a(): string; b(): string };
-    const client = newHttpBatchRpcSession<Svc>({ transport });
-    const pA = client.a();
-    const pB = client.b();
+    const client = newHttpBatchRpcSession({ transport });
+    const pA = client.call(a);
+    const pB = client.call(b);
     await expect(pA).rejects.toThrow(RpcError);
     await expect(pB).rejects.toThrow(RpcError);
+  });
+
+  it("decodes valid responses and rejects invalid responses via decodeResult", async () => {
+    const count = method<void, number>("count", {
+      decodeResult: (input) =>
+        typeof input === "number"
+          ? { ok: true, value: input * 10 }
+          : { ok: false, message: "Expected number" },
+    });
+
+    const okTransport: RpcRequestFn = async () =>
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: 4 });
+    expect(await newHttpBatchRpcSession({ transport: okTransport }).call(count)).toBe(40);
+
+    const badTransport: RpcRequestFn = async () =>
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: "oops" });
+    await expect(
+      newHttpBatchRpcSession({ transport: badTransport }).call(count),
+    ).rejects.toMatchObject({
+      code: "INVALID_RESPONSE",
+      method: "count",
+      message: "Expected number",
+    });
+    expect(
+      await newHttpBatchRpcSession({ transport: badTransport })
+        .call(count)
+        .catch((err) => err instanceof RpcProtocolError),
+    ).toBe(true);
   });
 });
 
@@ -197,23 +221,19 @@ describe("newHttpBatchRpcSession notifications", () => {
   it("sends a single notification without id and handles 204 empty response", async () => {
     const events: string[] = [];
     const sentBodies: string[] = [];
-    const svc = {
-      log(msg: string) {
-        events.push(msg);
-      },
-    };
+    const handler = createRpcHandler({ log }, { log: ({ msg }) => void events.push(msg) });
     const transport: RpcRequestFn = vi.fn(async (body: string) => {
       sentBodies.push(body);
       const res = await newHttpBatchRpcResponse(
         new Request("http://localhost/rpc", { method: "POST", body }),
-        svc,
+        handler,
       );
       expect(res.status).toBe(204);
       return res.text();
     });
 
-    const client = newHttpBatchRpcSession<typeof svc>({ transport });
-    const ret = client.notify.log("hello");
+    const client = newHttpBatchRpcSession({ transport });
+    const ret = client.notify(log, { msg: "hello" });
     expect(ret).toBeUndefined();
 
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -221,7 +241,7 @@ describe("newHttpBatchRpcSession notifications", () => {
     expect(sentBodies).toHaveLength(1);
     const parsed = JSON.parse(sentBodies[0]);
     expect(Array.isArray(parsed)).toBe(false);
-    expect(parsed).toEqual({ jsonrpc: "2.0", method: "log", params: ["hello"] });
+    expect(parsed).toEqual({ jsonrpc: "2.0", method: "log", params: { msg: "hello" } });
     expect("id" in parsed).toBe(false);
     expect(events).toEqual(["hello"]);
   });
@@ -229,31 +249,27 @@ describe("newHttpBatchRpcSession notifications", () => {
   it("batches multiple notifications in the same tick and accepts empty 204", async () => {
     const events: string[] = [];
     const sentBodies: string[] = [];
-    const svc = {
-      log(msg: string) {
-        events.push(msg);
-      },
-    };
+    const handler = createRpcHandler({ log }, { log: ({ msg }) => void events.push(msg) });
     const transport: RpcRequestFn = vi.fn(async (body: string) => {
       sentBodies.push(body);
       const res = await newHttpBatchRpcResponse(
         new Request("http://localhost/rpc", { method: "POST", body }),
-        svc,
+        handler,
       );
       expect(res.status).toBe(204);
       return res.text();
     });
 
-    const client = newHttpBatchRpcSession<typeof svc>({ transport });
-    client.notify.log("first");
-    client.notify.log("second");
+    const client = newHttpBatchRpcSession({ transport });
+    client.notify(log, { msg: "first" });
+    client.notify(log, { msg: "second" });
 
     await new Promise((resolve) => setTimeout(resolve, 10));
 
     expect(sentBodies).toHaveLength(1);
     expect(JSON.parse(sentBodies[0])).toEqual([
-      { jsonrpc: "2.0", method: "log", params: ["first"] },
-      { jsonrpc: "2.0", method: "log", params: ["second"] },
+      { jsonrpc: "2.0", method: "log", params: { msg: "first" } },
+      { jsonrpc: "2.0", method: "log", params: { msg: "second" } },
     ]);
     expect(events).toEqual(["first", "second"]);
   });
@@ -261,35 +277,34 @@ describe("newHttpBatchRpcSession notifications", () => {
   it("batches notifications alongside normal requests and resolves requests cleanly", async () => {
     const events: string[] = [];
     const sentBodies: string[] = [];
-    const svc = {
-      add(a: number, b: number) {
-        return a + b;
+    const handler = createRpcHandler(
+      { add, log },
+      {
+        add: ([x, y]) => x + y,
+        log: ({ msg }) => void events.push(msg),
       },
-      log(msg: string) {
-        events.push(msg);
-      },
-    };
+    );
     const transport: RpcRequestFn = vi.fn(async (body: string) => {
       sentBodies.push(body);
       const res = await newHttpBatchRpcResponse(
         new Request("http://localhost/rpc", { method: "POST", body }),
-        svc,
+        handler,
       );
       expect(res.status).toBe(200);
       return res.text();
     });
 
-    const client = newHttpBatchRpcSession<typeof svc>({ transport });
-    client.notify.log("before");
-    const sumPromise = client.add(2, 3);
-    client.notify.log("after");
+    const client = newHttpBatchRpcSession({ transport });
+    client.notify(log, { msg: "before" });
+    const sumPromise = client.call(add, [2, 3]);
+    client.notify(log, { msg: "after" });
 
     expect(await sumPromise).toBe(5);
     expect(sentBodies).toHaveLength(1);
     expect(JSON.parse(sentBodies[0])).toEqual([
-      { jsonrpc: "2.0", method: "log", params: ["before"] },
+      { jsonrpc: "2.0", method: "log", params: { msg: "before" } },
       { jsonrpc: "2.0", id: 1, method: "add", params: [2, 3] },
-      { jsonrpc: "2.0", method: "log", params: ["after"] },
+      { jsonrpc: "2.0", method: "log", params: { msg: "after" } },
     ]);
     expect(events).toEqual(["before", "after"]);
   });
@@ -298,9 +313,9 @@ describe("newHttpBatchRpcSession notifications", () => {
     const transport: RpcRequestFn = vi.fn(async () => {
       throw new Error("network down");
     });
-    const client = newHttpBatchRpcSession<{ ping(): void }>({ transport });
+    const client = newHttpBatchRpcSession({ transport });
 
-    expect(() => client.notify.ping()).not.toThrow();
+    expect(() => client.notify(ping)).not.toThrow();
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(transport).toHaveBeenCalledTimes(1);
   });
@@ -309,40 +324,14 @@ describe("newHttpBatchRpcSession notifications", () => {
 // --- Symbol.dispose tests ---
 
 describe("newHttpBatchRpcSession Symbol.dispose", () => {
-  it("has Symbol.dispose property", async () => {
+  it("has Symbol.dispose property and can be called without throwing", () => {
     const { transport } = mockTransport();
-    type Svc = { test(): string };
-    const client = newHttpBatchRpcSession<Svc>({ transport });
+    const client = newHttpBatchRpcSession({ transport });
 
     expect(typeof client[Symbol.dispose]).toBe("function");
-  });
-
-  it("Symbol.dispose can be called without throwing", async () => {
-    const { transport } = mockTransport();
-    type Svc = { test(): string };
-    const client = newHttpBatchRpcSession<Svc>({ transport });
-
     expect(() => {
       client[Symbol.dispose]();
     }).not.toThrow();
-  });
-
-  it("Symbol.dispose is non-enumerable", async () => {
-    const { transport } = mockTransport();
-    type Svc = { test(): string };
-    const client = newHttpBatchRpcSession<Svc>({ transport });
-
-    expect(Object.keys(client)).toHaveLength(0);
-  });
-
-  it("spreading the proxy does not include Symbol.dispose", async () => {
-    const { transport } = mockTransport();
-    type Svc = { test(): string };
-    const client = newHttpBatchRpcSession<Svc>({ transport });
-
-    const spread = { ...client };
-    expect(Object.keys(spread)).toHaveLength(0);
-    expect(Symbol.dispose in spread).toBe(false);
   });
 });
 
@@ -382,23 +371,21 @@ describe("newHttpBatchRpcResponse", () => {
 
   it("executes notification and returns 204", async () => {
     const fn = vi.fn();
-    const svc = { doStuff: fn };
+    const doStuff = notification<{ ok: boolean }>("doStuff");
+    const handler = createRpcHandler({ doStuff }, { doStuff: fn });
     const req = new Request("http://localhost/rpc", {
       method: "POST",
       body: JSON.stringify({ jsonrpc: "2.0", method: "doStuff", params: { ok: true } }),
     });
-    const res = await newHttpBatchRpcResponse(req, svc);
+    const res = await newHttpBatchRpcResponse(req, handler);
     expect(res.status).toBe(204);
     expect(fn).toHaveBeenCalledOnce();
     expect(fn).toHaveBeenCalledWith({ ok: true });
   });
 
   it("returns 200 with JSON body for named params request", async () => {
-    const svc = {
-      greet({ name }: { name: string }) {
-        return `Hello, ${name}!`;
-      },
-    };
+    const greet = method<{ name: string }, string>("greet");
+    const handler = createRpcHandler({ greet }, { greet: ({ name }) => `Hello, ${name}!` });
     const req = new Request("http://localhost/rpc", {
       method: "POST",
       body: JSON.stringify({
@@ -408,7 +395,7 @@ describe("newHttpBatchRpcResponse", () => {
         params: { name: "Ada" },
       }),
     });
-    const res = await newHttpBatchRpcResponse(req, svc);
+    const res = await newHttpBatchRpcResponse(req, handler);
     expect(res.status).toBe(200);
     const json = await res.json();
     expect(json).toEqual({ jsonrpc: "2.0", id: 1, result: "Hello, Ada!" });
@@ -433,7 +420,7 @@ describe("newHttpBatchRpcResponse", () => {
 
 describe("HTTP error explanations", () => {
   it("preserves the server's upload limit explanation for every call in a rejected batch", async () => {
-    let fetch = vi
+    const fetchSpy = vi
       .spyOn(globalThis, "fetch")
       .mockResolvedValue(
         Response.json(
@@ -441,11 +428,12 @@ describe("HTTP error explanations", () => {
           { status: 413 },
         ),
       );
-    using client = newHttpBatchRpcSession<{ add(a: number, b: number): number }>(
-      "https://example.com/jsonrpc",
-    );
+    using client = newHttpBatchRpcSession("https://example.com/jsonrpc");
     try {
-      let results = await Promise.allSettled([client.add(1, 2), client.add(3, 4)]);
+      const results = await Promise.allSettled([
+        client.call(add, [1, 2]),
+        client.call(add, [3, 4]),
+      ]);
       expect(results).toEqual([
         {
           status: "rejected",
@@ -463,7 +451,7 @@ describe("HTTP error explanations", () => {
         },
       ]);
     } finally {
-      fetch.mockRestore();
+      fetchSpy.mockRestore();
     }
   });
 
@@ -473,21 +461,19 @@ describe("HTTP error explanations", () => {
     ["application/json", '{"error":{"stack":"private"}}'],
     ["application/json", '{"error":"   "}'],
   ])("uses a nonempty status fallback for unusable %s responses", async (contentType, body) => {
-    let fetch = vi
+    const fetchSpy = vi
       .spyOn(globalThis, "fetch")
       .mockResolvedValue(
         new Response(body, { status: 503, headers: { "Content-Type": contentType } }),
       );
-    using client = newHttpBatchRpcSession<{ add(a: number, b: number): number }>(
-      "https://example.com/jsonrpc",
-    );
+    using client = newHttpBatchRpcSession("https://example.com/jsonrpc");
     try {
-      await expect(client.add(1, 2)).rejects.toMatchObject({
+      await expect(client.call(add, [1, 2])).rejects.toMatchObject({
         code: 503,
         message: "Request failed (HTTP 503).",
       });
     } finally {
-      fetch.mockRestore();
+      fetchSpy.mockRestore();
     }
   });
 });
@@ -496,38 +482,43 @@ describe("public handler errors", () => {
   it("serializes batch failures without losing diagnostics or changing protocol errors", async () => {
     const unexpected = Object.assign(new Error("private database detail"), { data: "private" });
     const onError = vi.fn();
-    const service = {
-      expected() {
-        throw new RpcError("Choose another name", -32009, { field: "name" });
+    const expected = method("expected");
+    const unexpectedMethod = method("unexpected");
+    const nonError = method("nonError");
+    const success = method<void, number>("success");
+    const handler = createRpcHandler(
+      { expected, unexpected: unexpectedMethod, nonError, success },
+      {
+        expected: () => {
+          throw new RpcError("Choose another name", -32009, { field: "name" });
+        },
+        unexpected: () => {
+          throw unexpected;
+        },
+        nonError: () => {
+          throw "private thrown string";
+        },
+        success: () => 42,
       },
-      unexpected() {
-        throw unexpected;
-      },
-      nonError() {
-        throw "private thrown string";
-      },
-      success() {
-        return 42;
-      },
-    };
+    );
     const response = await newHttpBatchRpcResponse(
       new Request("https://example.com/rpc", {
         method: "POST",
         body: JSON.stringify(
-          ["expected", "unexpected", "nonError", "success", "missing"].map((method, id) => ({
+          ["expected", "unexpected", "nonError", "success", "missing"].map((name, id) => ({
             jsonrpc: "2.0",
             id,
-            method,
+            method: name,
           })),
         ),
       }),
-      service,
+      handler,
       {
         onError,
-        serializeError(error, method) {
+        serializeError(error, methodName) {
           if (error instanceof RpcError)
             return { code: error.code, message: error.message, data: error.data };
-          return { code: -32603, message: `Could not complete ${method}. Check its result.` };
+          return { code: -32603, message: `Could not complete ${methodName}. Check its result.` };
         },
       },
     );
@@ -551,10 +542,14 @@ describe("public handler errors", () => {
       { jsonrpc: "2.0", id: 4, error: { code: -32601, message: "Method not found" } },
     ]);
     expect(onError).toHaveBeenCalledWith(
-      expect.objectContaining({ code: "HANDLER_ERROR", cause: unexpected }),
+      expect.objectContaining({ code: "HANDLER_ERROR", cause: unexpected, method: "unexpected" }),
     );
     expect(onError).toHaveBeenCalledWith(
-      expect.objectContaining({ code: "HANDLER_ERROR", cause: "private thrown string" }),
+      expect.objectContaining({
+        code: "HANDLER_ERROR",
+        cause: "private thrown string",
+        method: "nonError",
+      }),
     );
   });
 });

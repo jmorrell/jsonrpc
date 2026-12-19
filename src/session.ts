@@ -1,13 +1,24 @@
 import {
-  processRpc,
-  isJsonRpcResponse,
   createRequest,
+  isJsonRpcResponse,
+  processRpc,
   RpcError,
   RpcProtocolError,
-  RESERVED_PROPS,
 } from "./core.js";
-import type { RpcHandlerOptions } from "./core.js";
-import type { JsonRpcErrorResponse, NotifyMethods, PromisifyMethods } from "./core.js";
+import type {
+  AllowedMethods,
+  AllowedNotifications,
+  CallArgs,
+  Decoder,
+  JsonRpcParams,
+  JsonValue,
+  MethodResult,
+  NotifyArgs,
+  RpcCaller,
+  RpcContract,
+  RpcHandler,
+  RpcHandlerOptions,
+} from "./core.js";
 
 export { RpcError, RpcProtocolError } from "./core.js";
 export type { RpcProtocolErrorCode } from "./core.js";
@@ -33,14 +44,19 @@ export type RpcSessionOptions = RpcHandlerOptions & {
   role?: "initiator" | "acceptor"; // default: 'initiator'
 };
 
+export type RpcHandlerInput<TRemote extends RpcContract = RpcContract> =
+  | RpcHandler
+  | ((session: RpcSession<TRemote>) => RpcHandler);
+
 type PendingCall = {
-  resolve: (value: unknown) => void;
+  method: string;
+  decodeResult?: Decoder<any>;
+  resolve: (value: any) => void;
   reject: (reason: unknown) => void;
 };
 
-class RpcSessionImpl<TRemote extends object, TLocal extends object> {
-  readonly remote: PromisifyMethods<TRemote>;
-  readonly notify: NotifyMethods<TRemote>;
+class RpcSessionImpl<TRemote extends RpcContract> {
+  private handler: RpcHandler | undefined;
   private nextId: number;
   private readonly idStep: number;
   private readonly pendingCalls = new Map<number | string, PendingCall>();
@@ -51,7 +67,6 @@ class RpcSessionImpl<TRemote extends object, TLocal extends object> {
 
   constructor(
     private readonly transport: RpcTransport,
-    private readonly service: TLocal,
     options?: RpcSessionOptions,
   ) {
     const role = options?.role ?? "initiator";
@@ -59,8 +74,12 @@ class RpcSessionImpl<TRemote extends object, TLocal extends object> {
     this.nextId = role === "initiator" ? 1 : -1;
     this.idStep = role === "initiator" ? 1 : -1;
     this.handlerOptions = options;
+  }
 
-    transport.onMessage((message: string) => {
+  start(handler: RpcHandler | undefined): void {
+    this.handler = handler;
+
+    this.transport.onMessage((message: string) => {
       let parsed: unknown;
       try {
         parsed = JSON.parse(message);
@@ -78,16 +97,14 @@ class RpcSessionImpl<TRemote extends object, TLocal extends object> {
         return;
       }
 
-      const obj = parsed as Record<string, unknown>;
-
       // Route: has "method" → incoming request
-      if ("method" in obj) {
+      if ("method" in parsed) {
         this.handleIncomingRequest(parsed);
         return;
       }
 
       // Route: has "result" or "error" → incoming response
-      if ("result" in obj || "error" in obj) {
+      if ("result" in parsed || "error" in parsed) {
         this.handleIncomingResponse(parsed);
         return;
       }
@@ -98,7 +115,7 @@ class RpcSessionImpl<TRemote extends object, TLocal extends object> {
       );
     });
 
-    transport.onClose((reason?: Error) => {
+    this.transport.onClose((reason?: Error) => {
       if (this.closed) return;
       this.closed = true;
       const closeError = reason ?? new Error("Connection closed");
@@ -106,68 +123,65 @@ class RpcSessionImpl<TRemote extends object, TLocal extends object> {
         pending.reject(closeError);
       }
       this.pendingCalls.clear();
-      for (const handler of this.closeHandlers) {
-        handler();
+      for (const closeHandler of this.closeHandlers) {
+        closeHandler();
       }
-    });
-
-    this.remote = new Proxy({} as TRemote, {
-      get: (_target, prop) => {
-        if (typeof prop === "symbol") return undefined;
-        if (RESERVED_PROPS.has(prop as string)) return undefined;
-
-        return (...args: Array<unknown>) => {
-          if (this.closed) {
-            return Promise.reject(new Error("Session is closed"));
-          }
-
-          const id = this.nextId;
-          this.nextId += this.idStep;
-          const req = createRequest(prop as string, args, () => id);
-
-          return new Promise((resolve, reject) => {
-            this.pendingCalls.set(id, { resolve, reject });
-            try {
-              this.transport.send(JSON.stringify(req));
-            } catch (err) {
-              this.pendingCalls.delete(id);
-              reject(err);
-            }
-          });
-        };
-      },
-    }) as PromisifyMethods<TRemote>;
-
-    this.notify = new Proxy({} as NotifyMethods<TRemote>, {
-      get: (_target, prop) => {
-        if (typeof prop === "symbol") return undefined;
-        if (RESERVED_PROPS.has(prop)) return undefined;
-
-        return (...args: Array<unknown>): void => {
-          if (this.closed) {
-            this.onError?.(
-              new RpcProtocolError("SEND_FAILED", "Cannot send notification: session is closed"),
-            );
-            return;
-          }
-
-          const req = createRequest(prop, args);
-          try {
-            this.transport.send(JSON.stringify(req));
-          } catch (err) {
-            this.onError?.(
-              new RpcProtocolError("SEND_FAILED", "Failed to send JSON-RPC notification", {
-                cause: err,
-              }),
-            );
-          }
-        };
-      },
     });
   }
 
+  call<D extends AllowedMethods<TRemote>>(
+    descriptor: D,
+    ...args: CallArgs<D>
+  ): Promise<MethodResult<D>> {
+    if (this.closed) {
+      return Promise.reject(new Error("Session is closed"));
+    }
+
+    const id = this.nextId;
+    this.nextId += this.idStep;
+    const req = createRequest(descriptor.name, args[0] as JsonRpcParams | undefined, () => id);
+
+    return new Promise<MethodResult<D>>((resolve, reject) => {
+      this.pendingCalls.set(id, {
+        method: descriptor.name,
+        decodeResult: descriptor.decodeResult,
+        resolve,
+        reject,
+      });
+      try {
+        this.transport.send(JSON.stringify(req));
+      } catch (err) {
+        this.pendingCalls.delete(id);
+        reject(err);
+      }
+    });
+  }
+
+  notify<D extends AllowedNotifications<TRemote>>(descriptor: D, ...args: NotifyArgs<D>): void {
+    if (this.closed) {
+      this.onError?.(
+        new RpcProtocolError("SEND_FAILED", "Cannot send notification: session is closed", {
+          method: descriptor.name,
+        }),
+      );
+      return;
+    }
+
+    const req = createRequest(descriptor.name, args[0] as JsonRpcParams | undefined);
+    try {
+      this.transport.send(JSON.stringify(req));
+    } catch (err) {
+      this.onError?.(
+        new RpcProtocolError("SEND_FAILED", "Failed to send JSON-RPC notification", {
+          cause: err,
+          method: descriptor.name,
+        }),
+      );
+    }
+  }
+
   private async handleIncomingRequest(parsed: unknown): Promise<void> {
-    const response = await processRpc(parsed, this.service, this.handlerOptions);
+    const response = await processRpc(parsed, this.handler, this.handlerOptions);
     if (response === null) return;
 
     try {
@@ -182,8 +196,8 @@ class RpcSessionImpl<TRemote extends object, TLocal extends object> {
   private handleIncomingResponse(parsed: unknown): void {
     if (!isJsonRpcResponse(parsed)) {
       const error = new RpcProtocolError("INVALID_RESPONSE", "Received invalid JSON-RPC response");
-      if (typeof parsed === "object" && parsed !== null) {
-        const id = (parsed as Record<string, unknown>).id;
+      if (typeof parsed === "object" && parsed !== null && "id" in parsed) {
+        const id = parsed.id;
         if (typeof id === "string" || typeof id === "number") {
           const pending = this.pendingCalls.get(id);
           if (pending) {
@@ -215,11 +229,26 @@ class RpcSessionImpl<TRemote extends object, TLocal extends object> {
     this.pendingCalls.delete(id);
 
     if ("error" in parsed) {
-      const { code, message, data } = (parsed as JsonRpcErrorResponse).error;
+      const { code, message, data } = parsed.error;
       pending.reject(new RpcError(message, code, data));
-    } else {
-      pending.resolve(parsed.result);
+      return;
     }
+
+    if (pending.decodeResult) {
+      const decoded = pending.decodeResult(parsed.result as JsonValue);
+      if (!decoded.ok) {
+        const error = new RpcProtocolError("INVALID_RESPONSE", decoded.message, {
+          method: pending.method,
+        });
+        this.onError?.(error);
+        pending.reject(error);
+        return;
+      }
+      pending.resolve(decoded.value);
+      return;
+    }
+
+    pending.resolve(parsed.result);
   }
 
   onClose(handler: () => void): void {
@@ -247,19 +276,30 @@ class RpcSessionImpl<TRemote extends object, TLocal extends object> {
 
 // Public interface that wraps RpcSessionImpl and hides implementation details
 // (even from JavaScript with no type enforcement).
-export class RpcSession<TRemote extends object, TLocal extends object> {
-  #impl: RpcSessionImpl<TRemote, TLocal>;
+export class RpcSession<TRemote extends RpcContract = RpcContract>
+  implements RpcCaller<TRemote>, Disposable
+{
+  #impl: RpcSessionImpl<TRemote>;
 
-  constructor(transport: RpcTransport, service: TLocal, options?: RpcSessionOptions) {
-    this.#impl = new RpcSessionImpl(transport, service, options);
+  constructor(
+    transport: RpcTransport,
+    handler?: RpcHandlerInput<TRemote>,
+    options?: RpcSessionOptions,
+  ) {
+    this.#impl = new RpcSessionImpl(transport, options);
+    const resolvedHandler = typeof handler === "function" ? handler(this) : handler;
+    this.#impl.start(resolvedHandler);
   }
 
-  get remote(): PromisifyMethods<TRemote> {
-    return this.#impl.remote;
+  call<D extends AllowedMethods<TRemote>>(
+    descriptor: D,
+    ...args: CallArgs<D>
+  ): Promise<MethodResult<D>> {
+    return this.#impl.call(descriptor, ...args);
   }
 
-  get notify(): NotifyMethods<TRemote> {
-    return this.#impl.notify;
+  notify<D extends AllowedNotifications<TRemote>>(descriptor: D, ...args: NotifyArgs<D>): void {
+    this.#impl.notify(descriptor, ...args);
   }
 
   onClose(handler: () => void): void {

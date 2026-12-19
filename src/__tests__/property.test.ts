@@ -1,18 +1,21 @@
 import { describe, it, expect } from "vitest";
 import * as fc from "fast-check";
-import { processRpc } from "../core.js";
+import { createRpcHandler, method, notification, processRpc } from "../core.js";
 import type { JsonRpcResponse, JsonRpcErrorResponse } from "../core.js";
 
-// Service with methods that handle anything
-const service = {
-  echo(...args: any[]) {
-    return args;
+const echo = method<unknown[] | Record<string, unknown>, unknown>("echo");
+const add = method<[number, number], number>("add");
+const noop = method("noop");
+const record = notification<unknown[] | Record<string, unknown>>("record");
+
+const service = createRpcHandler(
+  { echo, add, noop },
+  {
+    echo: (params) => params,
+    add: ([a, b]) => a + b,
+    noop: () => {},
   },
-  add(a: number, b: number) {
-    return a + b;
-  },
-  noop() {},
-};
+);
 
 function isValidResponse(res: unknown): res is JsonRpcResponse {
   if (typeof res !== "object" || res === null) return false;
@@ -66,14 +69,17 @@ describe("property-based tests", () => {
             fc.dictionary(fc.string(), fc.jsonValue(), { maxKeys: 3 }),
           ),
         }),
-        async (notification) => {
+        async (notif) => {
           let called = false;
-          const svc = {
-            record(..._args: unknown[]) {
-              called = true;
+          const svc = createRpcHandler(
+            { record },
+            {
+              record: () => {
+                called = true;
+              },
             },
-          };
-          const result = await processRpc(notification, svc);
+          );
+          const result = await processRpc(notif, svc);
           expect(result).toBeNull();
           expect(called).toBe(true);
         },
@@ -135,7 +141,7 @@ describe("property-based tests", () => {
         fc.record({
           jsonrpc: fc.constant("2.0" as const),
           id: fc.oneof(fc.integer(), fc.string(), fc.constant(null)),
-          method: fc.string(), // random method names — most won't exist
+          method: fc.string(),
         }),
         async (request) => {
           const result = await processRpc(request, service);
