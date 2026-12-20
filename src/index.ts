@@ -2,11 +2,16 @@
 
 // HTTP batch transport
 export { newHttpBatchRpcResponse, newHttpBatchRpcSession } from "./http-batch.js";
-export type { RpcRequestFn, RpcFetchOptions, RpcClientOptions } from "./http-batch.js";
+export type {
+  RpcRequestFn,
+  RpcFetchOptions,
+  RpcClientOptions,
+  HttpBatchRpcSession,
+} from "./http-batch.js";
 
 // Session
 export { RpcSession } from "./session.js";
-export type { RpcTransport, RpcSessionOptions } from "./session.js";
+export type { RpcTransport, RpcSessionOptions, RpcHandlerInput } from "./session.js";
 
 // WebSocket transport
 export {
@@ -14,14 +19,32 @@ export {
   newWorkersWebSocketRpcSession,
   newWebSocketRpcSession,
 } from "./websocket.js";
+export type { WorkersWebSocketRpcResult, RpcWebSocketOptions } from "./websocket.js";
 
-// Core types and errors
-export { processRpc, RpcError, RpcProtocolError } from "./core.js";
+// Core handler, processor, types, and errors
+export {
+  createRpcHandler,
+  processRpc,
+  processSingleRequest,
+  RpcError,
+  RpcProtocolError,
+} from "./core.js";
 export type {
+  RpcContract,
+  RpcParams,
+  MethodName,
+  NotificationName,
+  MethodParams,
+  MethodResult,
+  NotificationParams,
+  CallArgs,
+  NotifyArgs,
+  RpcCaller,
+  RpcHandlers,
+  RpcHandler,
   RpcProtocolErrorCode,
+  RpcHandlerContext,
   RpcHandlerOptions,
-  PromisifyMethods,
-  NotifyMethods,
   JsonRpcParams,
   JsonRpcRequest,
   JsonRpcResponse,
@@ -32,30 +55,25 @@ export type {
 // Convenience dispatcher
 import { newHttpBatchRpcResponse } from "./http-batch.js";
 import { newWorkersWebSocketRpcResponse } from "./websocket.js";
-import type { RpcHandlerOptions } from "./core.js";
+import type { RpcHandler, RpcHandlerOptions } from "./core.js";
 
 /**
  * Convenience dispatcher for Cloudflare Workers.
  * Routes POST → HTTP batch (with CORS), Upgrade → WebSocket, else → 400.
- *
- * @param request - The HTTP request
- * @param service - The service object with methods to expose
- * @param options - RPC handler options
- * @returns A Response with appropriate status and headers
  */
-export async function newWorkersRpcResponse<T extends object>(
+export async function newWorkersRpcResponse(
   request: Request,
-  service: T,
+  handler: RpcHandler,
   options?: RpcHandlerOptions,
 ): Promise<Response> {
   // WebSocket upgrade
   if (request.headers.get("Upgrade") === "websocket") {
-    return newWorkersWebSocketRpcResponse(request, service, options);
+    return newWorkersWebSocketRpcResponse(request, handler, options);
   }
 
   // HTTP POST → batch with CORS
   if (request.method === "POST") {
-    const response = await newHttpBatchRpcResponse(request, service, options);
+    const response = await newHttpBatchRpcResponse(request, handler, options);
     const headers = new Headers(response.headers);
     headers.set("Access-Control-Allow-Origin", "*");
     return new Response(response.body, {

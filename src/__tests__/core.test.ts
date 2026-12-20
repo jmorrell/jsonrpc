@@ -1,13 +1,16 @@
 import { describe, it, expect, vi } from "vitest";
 import {
-  isJsonRpcResponse,
-  isJsonRpcRequest,
   createRequest,
-  RpcError,
+  createRpcHandler,
+  isJsonRpcRequest,
+  isJsonRpcResponse,
   processRpc,
+  RpcError,
   RpcProtocolError,
 } from "../core.js";
-import type { JsonRpcResponse } from "../core.js";
+import type { JsonRpcResponse, RpcCaller, RpcHandlerContext } from "../core.js";
+import { newHttpBatchRpcSession } from "../http-batch.js";
+import { newWebSocketRpcSession, newWorkersWebSocketRpcSession } from "../websocket.js";
 
 // --- isJsonRpcResponse ---
 
@@ -192,9 +195,9 @@ describe("createRequest", () => {
     expect("params" in req).toBe(false);
   });
 
-  it("omits params when empty array", () => {
-    const req = createRequest("ping", [], () => 1);
-    expect("params" in req).toBe(false);
+  it("preserves empty array params when explicitly provided", () => {
+    const req = createRequest("echo", [], () => 1);
+    expect(req).toEqual({ jsonrpc: "2.0", id: 1, method: "echo", params: [] });
   });
 
   it("creates request with named params (object)", () => {
@@ -217,11 +220,52 @@ describe("createRequest", () => {
     });
   });
 
-  it("creates notification (no id) when id generator returns undefined", () => {
+  it("creates notification (no id) when id generator is omitted", () => {
     const req = createRequest("logEvent", ["test"], undefined);
     expect(req.method).toBe("logEvent");
     expect(req.params).toEqual(["test"]);
     expect("id" in req).toBe(false);
+  });
+});
+
+// --- createRpcHandler runtime guards ---
+
+describe("createRpcHandler", () => {
+  it("rejects empty and rpc.-prefixed names at runtime", () => {
+    expect(() => createRpcHandler({ methods: { "": () => {} } } as any)).toThrow(/non-empty/);
+    expect(() => createRpcHandler({ methods: { "rpc.discover": () => {} } } as any)).toThrow(
+      /reserved prefix/,
+    );
+    expect(() => createRpcHandler({ notifications: { "rpc.notify": () => {} } } as any)).toThrow(
+      /reserved prefix/,
+    );
+  });
+
+  it("rejects duplicate wire names across methods and notifications at runtime", () => {
+    expect(() =>
+      createRpcHandler({
+        methods: { same: () => 1 },
+        notifications: { same: () => {} },
+      } as any),
+    ).toThrow(/Duplicate/);
+  });
+
+  it("rejects non-function handlers at runtime", () => {
+    expect(() => createRpcHandler({ methods: { bad: 42 } } as any)).toThrow(/Missing RPC handler/);
+  });
+
+  it("rejects class instances at runtime instead of silently registering zero methods", () => {
+    class ServiceImpl {
+      ping() {
+        return "pong";
+      }
+    }
+    interface Simple {
+      methods: { ping(): string };
+    }
+    expect(() => createRpcHandler<Simple>({ methods: new ServiceImpl() })).toThrow(
+      /plain object, not a class instance/,
+    );
   });
 });
 
@@ -241,31 +285,33 @@ describe("RpcError", () => {
 
 // --- processRpc ---
 
-// Test service
-const service = {
-  add(a: number, b: number) {
-    return a + b;
+interface TestServiceContract {
+  methods: {
+    add(params: [number, number]): number;
+    subtract(params: [number, number]): number;
+    greet(params: [string]): string;
+    throws(): never;
+    throwsWithCode(): never;
+    returnsUndefined(): undefined;
+    asyncAdd(params: [number, number]): Promise<number>;
+  };
+}
+
+const service = createRpcHandler<TestServiceContract>({
+  methods: {
+    add: ([a, b]) => a + b,
+    subtract: ([a, b]) => a - b,
+    greet: ([name]) => `Hello, ${name}!`,
+    throws: () => {
+      throw new Error("Something went wrong");
+    },
+    throwsWithCode: () => {
+      throw Object.assign(new Error("Custom error"), { code: 42, data: { detail: "extra info" } });
+    },
+    returnsUndefined: () => undefined,
+    asyncAdd: async ([a, b]) => a + b,
   },
-  subtract(a: number, b: number) {
-    return a - b;
-  },
-  greet(name: string) {
-    return `Hello, ${name}!`;
-  },
-  throws() {
-    throw new Error("Something went wrong");
-  },
-  throwsWithCode() {
-    throw Object.assign(new Error("Custom error"), { code: 42, data: { detail: "extra info" } });
-  },
-  returnsUndefined() {
-    return undefined;
-  },
-  async asyncAdd(a: number, b: number) {
-    return a + b;
-  },
-  notAFunction: 42 as any, // deliberate type violation to test non-function method error handling
-};
+});
 
 describe("processRpc single requests", () => {
   it("returns success for a valid call", async () => {
@@ -323,58 +369,15 @@ describe("processRpc single requests", () => {
     });
   });
 
-  it("rejects rpc.-prefixed methods", async () => {
-    const result = await processRpc({ jsonrpc: "2.0", id: 1, method: "rpc.discover" }, service);
-    expect(result).toEqual({
-      jsonrpc: "2.0",
-      id: 1,
-      error: { code: -32601, message: "Method not found" },
-    });
-  });
-
-  it("rejects Object.prototype methods (constructor)", async () => {
-    const result = await processRpc({ jsonrpc: "2.0", id: 1, method: "constructor" }, service);
-    expect(result).toEqual({
-      jsonrpc: "2.0",
-      id: 1,
-      error: { code: -32601, message: "Method not found" },
-    });
-  });
-
-  it("rejects Object.prototype methods (__proto__)", async () => {
-    const result = await processRpc({ jsonrpc: "2.0", id: 1, method: "__proto__" }, service);
-    expect(result).toEqual({
-      jsonrpc: "2.0",
-      id: 1,
-      error: { code: -32601, message: "Method not found" },
-    });
-  });
-
-  it("rejects Object.prototype methods (toString)", async () => {
-    const result = await processRpc({ jsonrpc: "2.0", id: 1, method: "toString" }, service);
-    expect(result).toEqual({
-      jsonrpc: "2.0",
-      id: 1,
-      error: { code: -32601, message: "Method not found" },
-    });
-  });
-
-  it("rejects Object.prototype methods (hasOwnProperty)", async () => {
-    const result = await processRpc({ jsonrpc: "2.0", id: 1, method: "hasOwnProperty" }, service);
-    expect(result).toEqual({
-      jsonrpc: "2.0",
-      id: 1,
-      error: { code: -32601, message: "Method not found" },
-    });
-  });
-
-  it("rejects non-function service properties", async () => {
-    const result = await processRpc({ jsonrpc: "2.0", id: 1, method: "notAFunction" }, service);
-    expect(result).toEqual({
-      jsonrpc: "2.0",
-      id: 1,
-      error: { code: -32601, message: "Method not found" },
-    });
+  it("rejects rpc.-prefixed and Object.prototype names", async () => {
+    for (const name of ["rpc.discover", "constructor", "__proto__", "toString", "hasOwnProperty"]) {
+      const result = await processRpc({ jsonrpc: "2.0", id: 1, method: name }, service);
+      expect(result).toEqual({
+        jsonrpc: "2.0",
+        id: 1,
+        error: { code: -32601, message: "Method not found" },
+      });
+    }
   });
 
   it("returns Invalid Request for primitives as input", async () => {
@@ -398,37 +401,24 @@ describe("processRpc single requests", () => {
   });
 
   it("dispatches named params (object) as a single argument", async () => {
-    const svc = {
-      subtractNamed({ minuend, subtrahend }: { minuend: number; subtrahend: number }) {
-        return minuend - subtrahend;
+    interface NamedContract {
+      methods: {
+        subtractNamed(params: { minuend: number; subtrahend: number }): number;
+      };
+    }
+    const handler = createRpcHandler<NamedContract>({
+      methods: {
+        subtractNamed: ({ minuend, subtrahend }) => minuend - subtrahend,
       },
-    };
+    });
     const result = await processRpc(
       { jsonrpc: "2.0", id: 1, method: "subtractNamed", params: { subtrahend: 23, minuend: 42 } },
-      svc,
+      handler,
     );
     expect(result).toEqual({
       jsonrpc: "2.0",
       id: 1,
       result: 19,
-    });
-  });
-
-  it("preserves `this` binding when dispatching named params", async () => {
-    class Counter {
-      offset = 10;
-      add({ value }: { value: number }) {
-        return this.offset + value;
-      }
-    }
-    const result = await processRpc(
-      { jsonrpc: "2.0", id: 1, method: "add", params: { value: 5 } },
-      new Counter(),
-    );
-    expect(result).toEqual({
-      jsonrpc: "2.0",
-      id: 1,
-      result: 15,
     });
   });
 
@@ -452,34 +442,44 @@ describe("processRpc single requests", () => {
     });
   });
 
-  it("calls onError with HANDLER_ERROR when handler throws", async () => {
+  it("calls onError with HANDLER_ERROR and method name when handler throws", async () => {
     const onError = vi.fn();
     await processRpc({ jsonrpc: "2.0", id: 1, method: "throws" }, service, { onError });
     expect(onError).toHaveBeenCalledOnce();
-    expect(onError.mock.calls[0][0]).toBeInstanceOf(RpcProtocolError);
-    expect(onError.mock.calls[0][0].code).toBe("HANDLER_ERROR");
-    expect(onError.mock.calls[0][0].cause).toBeInstanceOf(Error);
+    const err = onError.mock.calls[0][0];
+    expect(err).toBeInstanceOf(RpcProtocolError);
+    expect(err.code).toBe("HANDLER_ERROR");
+    expect(err.method).toBe("throws");
+    expect(err.cause).toBeInstanceOf(Error);
   });
 });
 
-// --- Notification handling ---
+// --- Notification & kind enforcement ---
 
-describe("processRpc notifications", () => {
+describe("processRpc notifications and kind enforcement", () => {
   it("executes handler and returns null for a notification (no id member)", async () => {
     const fn = vi.fn();
-    const svc = { doStuff: fn };
-    const result = await processRpc({ jsonrpc: "2.0", method: "doStuff", params: [1, 2] }, svc);
+    interface C {
+      notifications: { doStuff(params: [number, number]): void };
+    }
+    const handler = createRpcHandler<C>({ notifications: { doStuff: fn } });
+    const result = await processRpc({ jsonrpc: "2.0", method: "doStuff", params: [1, 2] }, handler);
     expect(result).toBeNull();
     expect(fn).toHaveBeenCalledOnce();
-    expect(fn).toHaveBeenCalledWith(1, 2);
+    expect(fn).toHaveBeenCalledWith([1, 2]);
   });
 
   it("executes notification with named params (object)", async () => {
     const fn = vi.fn();
-    const svc = { "notifications/initialized": fn };
+    interface C {
+      notifications: { "notifications/initialized"(params: { ready: boolean }): void };
+    }
+    const handler = createRpcHandler<C>({
+      notifications: { "notifications/initialized": fn },
+    });
     const result = await processRpc(
       { jsonrpc: "2.0", method: "notifications/initialized", params: { ready: true } },
-      svc,
+      handler,
     );
     expect(result).toBeNull();
     expect(fn).toHaveBeenCalledOnce();
@@ -488,23 +488,52 @@ describe("processRpc notifications", () => {
 
   it("executes notification without params", async () => {
     const fn = vi.fn();
-    const svc = { ping: fn };
-    const result = await processRpc({ jsonrpc: "2.0", method: "ping" }, svc);
+    interface C {
+      notifications: { ping(): void };
+    }
+    const handler = createRpcHandler<C>({ notifications: { ping: fn } });
+    const result = await processRpc({ jsonrpc: "2.0", method: "ping" }, handler);
     expect(result).toBeNull();
     expect(fn).toHaveBeenCalledOnce();
     expect(fn).toHaveBeenCalledWith();
   });
 
-  it("returns null without error for notification targeting unknown or restricted methods", async () => {
+  it("rejects a request with id targeting a notification without calling it", async () => {
+    const fn = vi.fn();
+    interface C {
+      notifications: { evt(): void };
+    }
+    const handler = createRpcHandler<C>({ notifications: { evt: fn } });
+    const result = await processRpc({ jsonrpc: "2.0", id: 1, method: "evt" }, handler);
+    expect(result).toEqual({
+      jsonrpc: "2.0",
+      id: 1,
+      error: { code: -32601, message: "Method not found" },
+    });
+    expect(fn).not.toHaveBeenCalled();
+  });
+
+  it("drops a notification targeting a method and reports METHOD_MISMATCH", async () => {
+    const fn = vi.fn(() => 42);
+    interface C {
+      methods: { getVal(): number };
+    }
+    const handler = createRpcHandler<C>({ methods: { getVal: fn } });
     const onError = vi.fn();
-    for (const method of [
-      "nonexistent",
-      "rpc.internal",
-      "constructor",
-      "toString",
-      "notAFunction",
-    ]) {
-      const result = await processRpc({ jsonrpc: "2.0", method }, service, { onError });
+    const result = await processRpc({ jsonrpc: "2.0", method: "getVal" }, handler, { onError });
+    expect(result).toBeNull();
+    expect(fn).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledOnce();
+    expect(onError.mock.calls[0][0]).toMatchObject({
+      code: "METHOD_MISMATCH",
+      method: "getVal",
+    });
+  });
+
+  it("returns null without error for notification targeting unknown or restricted names", async () => {
+    const onError = vi.fn();
+    for (const name of ["nonexistent", "rpc.internal", "constructor", "toString"]) {
+      const result = await processRpc({ jsonrpc: "2.0", method: name }, service, { onError });
       expect(result).toBeNull();
     }
     expect(onError).not.toHaveBeenCalled();
@@ -514,12 +543,17 @@ describe("processRpc notifications", () => {
     const onError = vi.fn();
     const serializeError = vi.fn();
     const boom = new Error("notification boom");
-    const svc = {
-      notify() {
-        throw boom;
+    interface C {
+      notifications: { notify(): void };
+    }
+    const handler = createRpcHandler<C>({
+      notifications: {
+        notify: () => {
+          throw boom;
+        },
       },
-    };
-    const result = await processRpc({ jsonrpc: "2.0", method: "notify" }, svc, {
+    });
+    const result = await processRpc({ jsonrpc: "2.0", method: "notify" }, handler, {
       onError,
       serializeError,
     });
@@ -544,6 +578,128 @@ describe("processRpc notifications", () => {
   });
 });
 
+// --- paramsMode ---
+
+describe("paramsMode", () => {
+  it("paramsMode: 'named-only' rejects array params on requests and notifications", async () => {
+    const onError = vi.fn();
+    interface C {
+      methods: { add(params: [number, number]): number };
+      notifications: { ping(params: unknown[]): void };
+    }
+    const handler = createRpcHandler<C>({
+      methods: { add: ([a, b]) => a + b },
+      notifications: { ping: () => {} },
+    });
+
+    const reqRes = await processRpc(
+      { jsonrpc: "2.0", id: 1, method: "add", params: [1, 2] },
+      handler,
+      { paramsMode: "named-only", onError },
+    );
+    expect(reqRes).toEqual({
+      jsonrpc: "2.0",
+      id: 1,
+      error: { code: -32602, message: "Invalid params" },
+    });
+
+    const notifRes = await processRpc({ jsonrpc: "2.0", method: "ping", params: [1] }, handler, {
+      paramsMode: "named-only",
+      onError,
+    });
+    expect(notifRes).toBeNull();
+    expect(onError).toHaveBeenCalledOnce();
+    expect(onError.mock.calls[0][0]).toMatchObject({ code: "INVALID_PARAMS", method: "ping" });
+  });
+});
+
+// --- Middleware ---
+
+describe("middleware", () => {
+  it("exposes request context for single requests and 1-item batches, and batch context for multi-item batches", async () => {
+    const contexts: RpcHandlerContext[] = [];
+    const middleware = async <T>(ctx: RpcHandlerContext, next: () => Promise<T>) => {
+      contexts.push(ctx);
+      return next();
+    };
+
+    await processRpc({ jsonrpc: "2.0", id: 1, method: "add", params: [1, 2] }, service, {
+      middleware,
+    });
+    await processRpc([{ jsonrpc: "2.0", id: 1, method: "add", params: [1, 2] }], service, {
+      middleware,
+    });
+    await processRpc(
+      [
+        { jsonrpc: "2.0", id: 1, method: "add", params: [1, 2] },
+        { jsonrpc: "2.0", id: 2, method: "subtract", params: [5, 3] },
+      ],
+      service,
+      { middleware },
+    );
+
+    expect(contexts).toEqual([
+      { kind: "request", method: "add" },
+      { kind: "request", method: "add" },
+      { kind: "batch", methods: ["add", "subtract"] },
+    ]);
+  });
+
+  it("turns thrown middleware errors into JSON-RPC error responses (or null for notifications)", async () => {
+    const onError = vi.fn();
+    const unauthorized = new RpcError("Unauthorized", -32001);
+    const denyMiddleware = async <T>(_ctx: RpcHandlerContext, _next: () => Promise<T>) => {
+      throw unauthorized;
+    };
+
+    interface NotifContract {
+      notifications: { ping(): void };
+    }
+    const notifHandler = createRpcHandler<NotifContract>({ notifications: { ping: () => {} } });
+
+    const singleRes = await processRpc(
+      { jsonrpc: "2.0", id: 1, method: "add", params: [1, 2] },
+      service,
+      { middleware: denyMiddleware, onError },
+    );
+    expect(singleRes).toEqual({
+      jsonrpc: "2.0",
+      id: 1,
+      error: { code: -32001, message: "Unauthorized" },
+    });
+
+    const notifRes = await processRpc({ jsonrpc: "2.0", method: "ping" }, notifHandler, {
+      middleware: denyMiddleware,
+      onError,
+    });
+    expect(notifRes).toBeNull();
+
+    const batchRes = await processRpc(
+      [
+        { jsonrpc: "2.0", id: 1, method: "add", params: [1, 2] },
+        { jsonrpc: "2.0", id: 2, method: "subtract", params: [5, 3] },
+      ],
+      service,
+      { middleware: denyMiddleware, onError },
+    );
+    expect(batchRes).toEqual([
+      { jsonrpc: "2.0", id: 1, error: { code: -32001, message: "Unauthorized" } },
+      { jsonrpc: "2.0", id: 2, error: { code: -32001, message: "Unauthorized" } },
+    ]);
+
+    const notifBatchRes = await processRpc(
+      [
+        { jsonrpc: "2.0", method: "ping" },
+        { jsonrpc: "2.0", method: "ping" },
+      ],
+      notifHandler,
+      { middleware: denyMiddleware, onError },
+    );
+    expect(notifBatchRes).toBeNull();
+    expect(onError).toHaveBeenCalledTimes(4);
+  });
+});
+
 // --- Batch tests ---
 
 describe("processRpc batch", () => {
@@ -563,21 +719,33 @@ describe("processRpc batch", () => {
 
   it("executes notifications and returns responses only for non-notifications in mixed batch", async () => {
     const fn = vi.fn();
-    const svc = { ...service, logEvent: fn };
+    interface C {
+      methods: {
+        add(params: [number, number]): number;
+        subtract(params: [number, number]): number;
+      };
+      notifications: {
+        logEvent(params: [string]): void;
+      };
+    }
+    const handler = createRpcHandler<C>({
+      methods: { add: ([a, b]) => a + b, subtract: ([a, b]) => a - b },
+      notifications: { logEvent: fn },
+    });
     const result = await processRpc(
       [
         { jsonrpc: "2.0", id: 1, method: "add", params: [1, 2] },
         { jsonrpc: "2.0", method: "logEvent", params: ["test"] },
         { jsonrpc: "2.0", id: 2, method: "subtract", params: [5, 3] },
       ],
-      svc,
+      handler,
     );
     expect(result).toEqual([
       { jsonrpc: "2.0", id: 1, result: 3 },
       { jsonrpc: "2.0", id: 2, result: 2 },
     ]);
     expect(fn).toHaveBeenCalledOnce();
-    expect(fn).toHaveBeenCalledWith("test");
+    expect(fn).toHaveBeenCalledWith(["test"]);
   });
 
   it("returns Invalid Request error for empty array", async () => {
@@ -617,13 +785,19 @@ describe("processRpc batch", () => {
   it("executes all notifications and returns null for all-notification batch", async () => {
     const fn1 = vi.fn();
     const fn2 = vi.fn();
-    const svc = { a: fn1, b: fn2 };
+    interface C {
+      notifications: {
+        a(): void;
+        b(params: { ok: boolean }): void;
+      };
+    }
+    const handler = createRpcHandler<C>({ notifications: { a: fn1, b: fn2 } });
     const result = await processRpc(
       [
         { jsonrpc: "2.0", method: "a" },
         { jsonrpc: "2.0", method: "b", params: { ok: true } },
       ],
-      svc,
+      handler,
     );
     expect(result).toBeNull();
     expect(fn1).toHaveBeenCalledOnce();
@@ -653,30 +827,37 @@ describe("processRpc batch", () => {
 
   it("executes batch items concurrently", async () => {
     const order: number[] = [];
-    const svc = {
-      async slow() {
-        order.push(1);
-        await new Promise((r) => setTimeout(r, 50));
-        order.push(3);
-        return "slow";
+    interface C {
+      methods: {
+        slow(): Promise<string>;
+        fast(): Promise<string>;
+      };
+    }
+    const handler = createRpcHandler<C>({
+      methods: {
+        slow: async () => {
+          order.push(1);
+          await new Promise((r) => setTimeout(r, 50));
+          order.push(3);
+          return "slow";
+        },
+        fast: async () => {
+          order.push(2);
+          return "fast";
+        },
       },
-      async fast() {
-        order.push(2);
-        return "fast";
-      },
-    };
+    });
     const result = await processRpc(
       [
         { jsonrpc: "2.0", id: 1, method: "slow" },
         { jsonrpc: "2.0", id: 2, method: "fast" },
       ],
-      svc,
+      handler,
     );
     expect(result).toEqual([
       { jsonrpc: "2.0", id: 1, result: "slow" },
       { jsonrpc: "2.0", id: 2, result: "fast" },
     ]);
-    // Both start before slow finishes
     expect(order[0]).toBe(1);
     expect(order[1]).toBe(2);
   });
@@ -692,9 +873,10 @@ describe("RpcProtocolError", () => {
     expect(err.name).toBe("RpcProtocolError");
   });
 
-  it("stores the error code", () => {
-    const err = new RpcProtocolError("HANDLER_ERROR", "handler threw");
+  it("stores the error code and optional method", () => {
+    const err = new RpcProtocolError("HANDLER_ERROR", "handler threw", { method: "foo" });
     expect(err.code).toBe("HANDLER_ERROR");
+    expect(err.method).toBe("foo");
   });
 
   it("stores the cause when provided", () => {
@@ -710,17 +892,302 @@ describe("RpcProtocolError", () => {
 
   it("HANDLER_ERROR wraps the original error as cause", async () => {
     const originalError = new Error("kaboom");
-    const svc = {
-      explode() {
-        throw originalError;
+    interface C {
+      methods: { explode(): void };
+    }
+    const handler = createRpcHandler<C>({
+      methods: {
+        explode: () => {
+          throw originalError;
+        },
       },
-    };
+    });
     const onError = vi.fn();
-    await processRpc({ jsonrpc: "2.0", id: 1, method: "explode" }, svc, { onError });
+    await processRpc({ jsonrpc: "2.0", id: 1, method: "explode" }, handler, { onError });
     expect(onError).toHaveBeenCalledOnce();
     const err = onError.mock.calls[0][0];
     expect(err).toBeInstanceOf(RpcProtocolError);
     expect(err.code).toBe("HANDLER_ERROR");
+    expect(err.method).toBe("explode");
     expect(err.cause).toBe(originalError);
+  });
+});
+
+// --- Compile-time type checks (verified by `tsc --noEmit`) ---
+
+describe("type-level guarantees", () => {
+  it("enforces pure-type contract method/notification separation, params, exhaustiveness, and interface compatibility", () => {
+    // 1. Standard pure-type contract with optional notifications section
+    interface MyContract {
+      methods: {
+        hello(params: { name: string }): string;
+        helloAsync(params: { name: string }): Promise<string>;
+        ping(): { ok: true };
+        voidParam(params: void): "ok";
+        list(params?: { limit?: number }): string[];
+        add(params: [number, number]): number;
+      };
+      notifications?: {
+        logEvent(params: { message: string }): void;
+        heartbeat(): void;
+      };
+    }
+
+    // 2. Separate TypeScript interfaces (no implicit index signature) plugged into methods/notifications
+    interface SaveRequest {
+      url: string;
+    }
+    interface SaveResponse {
+      id: string;
+    }
+    interface MagpieService {
+      saveItem(request: SaveRequest): Promise<SaveResponse>;
+      listItems(request?: { limit?: number }): Promise<SaveResponse[]>;
+      ping(): Promise<{ ok: true }>;
+      listTokens(request: Record<string, never>): Promise<string[]>;
+    }
+    interface MagpieNotifications {
+      itemUpdated(params: { id: string }): void;
+    }
+    interface MagpieContract {
+      methods: MagpieService;
+      notifications: MagpieNotifications;
+    }
+
+    // 3. Methods-only and notifications-only contracts
+    interface MethodsOnly {
+      methods: {
+        hello(params: { name: string }): string;
+      };
+    }
+    interface NotificationsOnly {
+      notifications: {
+        tick(): void;
+      };
+    }
+
+    // Exact-type equality helper so `any` cannot silently satisfy positive return-type assertions
+    type Equal<A, B> =
+      (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+    const assertExact = <T extends true>(_v?: T) => {};
+
+    const _checkTypes = (caller: RpcCaller<MyContract>, req: Request, ws: WebSocket) => {
+      // Valid calls & notifications (verified with exact type equality, not mere assignability)
+      const g = caller.call("hello", { name: "World" });
+      const ga = caller.call("helloAsync", { name: "World" });
+      const p = caller.call("ping");
+      const v = caller.call("voidParam");
+      const l1 = caller.call("list");
+      const l2 = caller.call("list", { limit: 10 });
+      const a = caller.call("add", [1, 2]);
+      assertExact<Equal<typeof g, Promise<string>>>();
+      assertExact<Equal<typeof ga, Promise<string>>>();
+      assertExact<Equal<typeof p, Promise<{ ok: true }>>>();
+      assertExact<Equal<typeof v, Promise<"ok">>>();
+      assertExact<Equal<typeof l1, Promise<string[]>>>();
+      assertExact<Equal<typeof l2, Promise<string[]>>>();
+      assertExact<Equal<typeof a, Promise<number>>>();
+      caller.notify("logEvent", { message: "hi" });
+      caller.notify("heartbeat");
+
+      // Union method names are rejected so mismatched params cannot cross methods
+      const unionMethod = "hello" as "hello" | "add";
+      // @ts-expect-error union method name rejected
+      caller.call(unionMethod, { name: "World" });
+
+      // Client compile-time errors:
+      // @ts-expect-error cannot call() a notification
+      caller.call("logEvent", { message: "hi" });
+      // @ts-expect-error cannot notify() a method
+      caller.notify("hello", { name: "World" });
+      // @ts-expect-error nonsensical unknown method name
+      caller.call("nonsense");
+      // @ts-expect-error nonsensical unknown notification name
+      caller.notify("nonsense");
+      // @ts-expect-error invalid param payload
+      caller.call("hello", { bad: 1 });
+      // @ts-expect-error required params cannot be omitted
+      caller.call("hello");
+      // @ts-expect-error void-param method rejects extra argument
+      caller.call("ping", {});
+      // @ts-expect-error void-param notification rejects extra argument
+      caller.notify("heartbeat", {});
+      // @ts-expect-error multi-arg call instead of tuple param
+      caller.call("add", 1, 2);
+
+      // Server handler exhaustiveness & excess property checks:
+      createRpcHandler<MyContract>({
+        methods: {
+          hello: ({ name }) => `Hello, ${name}!`,
+          helloAsync: async ({ name }) => `Hello, ${name}!`,
+          ping: () => ({ ok: true }),
+          voidParam: () => "ok",
+          list: (params) => (params?.limit ? ["a"] : []),
+          add: ([a, b]) => a + b,
+        },
+        notifications: {
+          logEvent: ({ message }) => void message,
+          heartbeat: () => {},
+        },
+      });
+
+      createRpcHandler<MethodsOnly>({
+        methods: {
+          hello: ({ name }) => `Hello, ${name}!`,
+        },
+      });
+
+      // @ts-expect-error missing notifications section when contract declares notifications
+      createRpcHandler<MyContract>({
+        methods: {
+          hello: ({ name }) => name,
+          helloAsync: async ({ name }) => name,
+          ping: () => ({ ok: true }),
+          voidParam: () => "ok",
+          list: () => [],
+          add: ([a, b]) => a + b,
+        },
+      });
+
+      createRpcHandler<MethodsOnly>({
+        // @ts-expect-error missing required method key
+        methods: {},
+      });
+
+      createRpcHandler<MethodsOnly>({
+        methods: {
+          hello: ({ name }) => name,
+          // @ts-expect-error extra unknown method key
+          extra: () => "nope",
+        },
+      });
+
+      createRpcHandler<MethodsOnly>({
+        methods: { hello: ({ name }) => name },
+        notifications: {
+          // @ts-expect-error extra notification key on methods-only contract
+          extra: () => {},
+        },
+      });
+
+      createRpcHandler<NotificationsOnly>({
+        notifications: { tick: () => {} },
+      });
+
+      createRpcHandler<NotificationsOnly>({
+        methods: {
+          // @ts-expect-error extra method key on notifications-only contract
+          extra: () => 1,
+        },
+        notifications: { tick: () => {} },
+      });
+
+      // Separate `interface` plugged into `methods:` works with HTTP, WebSocket, and createRpcHandler
+      const magpieHttp = newHttpBatchRpcSession<MagpieContract>("https://example.com/api");
+      const _ms1: Promise<SaveResponse> = magpieHttp.call("saveItem", {
+        url: "https://example.com",
+      });
+      const _ms2: Promise<SaveResponse[]> = magpieHttp.call("listItems");
+      const _ms3: Promise<{ ok: true }> = magpieHttp.call("ping");
+      const _ms4: Promise<string[]> = magpieHttp.call("listTokens", {});
+      magpieHttp.notify("itemUpdated", { id: "1" });
+      // @ts-expect-error invalid call on interface contract
+      magpieHttp.call("nonsense");
+
+      const magpieWs = newWebSocketRpcSession<MagpieContract>(ws);
+      const _ws1: Promise<SaveResponse> = magpieWs.call("saveItem", { url: "https://example.com" });
+      magpieWs.notify("itemUpdated", { id: "1" });
+
+      const magpieHandler = createRpcHandler<MagpieContract>({
+        methods: {
+          saveItem: async ({ url }) => ({ id: url }),
+          listItems: async () => [],
+          ping: async () => ({ ok: true }),
+          listTokens: async () => [],
+        },
+        notifications: {
+          itemUpdated: ({ id }) => void id,
+        },
+      });
+
+      const upgrade = newWorkersWebSocketRpcSession<MagpieContract>(req, magpieHandler);
+      // @ts-expect-error cannot access session before narrowing upgrade.ok
+      void upgrade.session;
+      if (upgrade.ok) {
+        const _ws2: Promise<{ ok: true }> = upgrade.session.call("ping");
+        void _ws2;
+      }
+
+      // Raw plain object rejected where RpcHandler is required
+      // @ts-expect-error raw service object is not an RpcHandler
+      processRpc({}, { ping: () => "pong" });
+
+      // Invalid contract shapes rejected per JSON-RPC 2.0 §4.2
+      interface BadStringParam {
+        methods: { greet(name: string): string };
+      }
+      interface BadOptionalPrimitive {
+        methods: { greet(name?: number): string };
+      }
+      interface BadNullParam {
+        methods: { bad(x: null): void };
+      }
+      interface BadFunctionParam {
+        methods: { bad(fn: () => void): void };
+      }
+      interface BadDateParam {
+        methods: { when(d: Date): void };
+      }
+      interface BadEmptyName {
+        methods: { "": () => void };
+      }
+      interface BadMultiArg {
+        methods: { add(a: number, b: number): number };
+      }
+      interface BadOverlap {
+        methods: { dup(): string };
+        notifications: { dup(): void };
+      }
+      interface BadReserved {
+        methods: { "rpc.discover"(): string };
+      }
+      interface BadNotifReturn {
+        notifications: { log(params: { msg: string }): string };
+      }
+
+      // @ts-expect-error primitive string param rejected
+      newHttpBatchRpcSession<BadStringParam>("https://example.com/api");
+      // @ts-expect-error optional primitive param rejected
+      newHttpBatchRpcSession<BadOptionalPrimitive>("https://example.com/api");
+      // @ts-expect-error null param rejected
+      newHttpBatchRpcSession<BadNullParam>("https://example.com/api");
+      // @ts-expect-error function param rejected
+      newHttpBatchRpcSession<BadFunctionParam>("https://example.com/api");
+      // @ts-expect-error Date param rejected (serializes to string on the wire)
+      newHttpBatchRpcSession<BadDateParam>("https://example.com/api");
+      // @ts-expect-error empty method name rejected
+      newHttpBatchRpcSession<BadEmptyName>("https://example.com/api");
+      // @ts-expect-error multi-arg method rejected
+      newHttpBatchRpcSession<BadMultiArg>("https://example.com/api");
+      // @ts-expect-error overlapping method/notification name rejected
+      newHttpBatchRpcSession<BadOverlap>("https://example.com/api");
+      // @ts-expect-error rpc.-prefixed method name rejected
+      newHttpBatchRpcSession<BadReserved>("https://example.com/api");
+      // @ts-expect-error notification returning non-void rejected
+      newHttpBatchRpcSession<BadNotifReturn>("https://example.com/api");
+
+      // Explicit `any` param remains usable without opaque constraint errors
+      interface AnyParamContract {
+        methods: { raw(params: any): string };
+      }
+      const anyClient = newHttpBatchRpcSession<AnyParamContract>("https://example.com/api");
+      const anyRes = anyClient.call("raw", { anything: 1 });
+      assertExact<Equal<typeof anyRes, Promise<string>>>();
+
+      void [_ms1, _ms2, _ms3, _ms4, _ws1];
+    };
+    void _checkTypes;
+
+    expect(true).toBe(true);
   });
 });

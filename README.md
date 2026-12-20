@@ -57,42 +57,56 @@ Cap'n Web is strictly more powerful, and I look forward to seeing it grow and ma
 This serves as the service contract. Import it on both client and server for end-to-end type safety.
 
 ```ts
-export type HelloService = {
-  hello(name: string): string;
-};
+export interface HelloService {
+  methods: {
+    hello(params: { name: string }): Promise<string>;
+    ping(): Promise<{ ok: true }>;
+  };
+  notifications?: {
+    logEvent(params: { message: string }): void;
+  };
+}
 ```
+
+Params may be an object or an array (or omitted).
 
 ### Client (HTTP)
 
 ```ts
 import { newHttpBatchRpcSession } from "@jmorrell/jsonrpc";
+import type { HelloService } from "./contract";
 
 const client = newHttpBatchRpcSession<HelloService>("https://example.com/api");
 
-const result = await client.hello("World");
-
-console.log(result);
+const greeting = await client.call("hello", { name: "World" });
+const pong = await client.call("ping");
+client.notify("logEvent", { message: "greeted" });
 ```
 
-Full autocompletion. Every method returns a `Promise` of its return type.
+TypeScript validates method names, parameter types, and return types. You get full autocompletion and errors.
 
 ### Server (Cloudflare Workers)
 
 ```ts
-import { newWorkersRpcResponse } from "@jmorrell/jsonrpc";
+import { createRpcHandler, newWorkersRpcResponse } from "@jmorrell/jsonrpc";
+import type { HelloService } from "./contract";
 
-export class HelloServiceImpl implements HelloService {
-  hello(name: string) {
-    return `Hello, ${name}!`;
-  }
-}
+const handler = createRpcHandler<HelloService>({
+  methods: {
+    hello: async ({ name }) => `Hello, ${name}!`,
+    ping: async () => ({ ok: true }),
+  },
+  notifications: {
+    logEvent: ({ message }) => console.log(message),
+  },
+});
 
 export default {
-  async fetch(request: Request, env: Env) {
-    let url = new URL(request.url);
+  fetch(request: Request) {
+    const url = new URL(request.url);
 
     if (url.pathname === "/api") {
-      return newWorkersRpcResponse(request, new HelloServiceImpl());
+      return newWorkersRpcResponse(request, handler);
     }
 
     return new Response("Not found", { status: 404 });
@@ -100,110 +114,96 @@ export default {
 };
 ```
 
-## JSON-RPC Spec Support
+## JSON-RPC spec support
 
-This library implements the [JSON-RPC 2.0 Specification](https://www.jsonrpc.org/specification), including:
-
-- **Positional and named parameters** — array `params` are spread as positional arguments (`method(...params)`), while object `params` are passed as a single object argument (`method(params)`). That means a TypeScript method like `example({ a, b }: { a: string; b: string })` works seamlessly whether called from the typed proxy (`params: [{ a, b }]`) or by a standard JSON-RPC / MCP client using named parameters (`params: { a, b }`).
-- **Notifications** — requests without an `id` execute the target method on the server and produce no response (`processRpc` returns `null`, HTTP returns `204 No Content`, WebSocket sends nothing). Any handler errors on notifications are reported to `onError` (`HANDLER_ERROR`) without sending an error response. Clients can send fire-and-forget notifications with `client.notify.<method>(...)` (HTTP) and `session.notify.<method>(...)` (WebSocket).
-- **Batches** — mixed batches of requests and notifications execute concurrently, returning only responses for non-notification requests (or `null` / `204` if all items are notifications).
+This library implements the [JSON-RPC 2.0 Specification](https://www.jsonrpc.org/specification).
 
 ## HTTP client API
 
 ### Auto-batching
 
-Calls made in the same event loop turn are batched into a single HTTP request:
+Calls and notifications made in the same event loop turn batch into one HTTP request via `setTimeout(0)`:
 
 ```ts
-// These three calls produce ONE HTTP request with a JSON-RPC batch array.
-const [sum, difference, product] = await Promise.all([
-  client.add(1, 2),
-  client.subtract(5, 3),
-  client.multiply(2, 4),
+const [a, b] = await Promise.all([
+  client.call("hello", { name: "Ada" }),
+  client.call("hello", { name: "Grace" }),
 ]);
-```
-
-Batching uses `setTimeout(0)` -- all synchronous calls and microtasks (`.then()`, `queueMicrotask`) within the same turn are included.
-
-### Notifications
-
-Use `client.notify` to send fire-and-forget JSON-RPC notifications (no `id`, no response expected). Notifications batch alongside normal calls in the same event loop turn:
-
-```ts
-client.notify.logEvent("page_view");
-const result = await client.add(1, 2);
 ```
 
 ### Custom headers
 
 ```ts
-const client = newHttpBatchRpcSession<MathService>({
+const client = newHttpBatchRpcSession<HelloService>({
   url: "https://example.com/api",
   getHeaders: () => ({ Authorization: `Bearer ${token}` }),
 });
 ```
 
-`getHeaders` can be async.
+`getHeaders` can be async. You can also pass a custom `transport` function instead of `url`.
 
 ## WebSocket RPC
 
-`newWebSocketRpcSession` creates a typed RPC session over a WebSocket. Pass a URL string and it connects for you, or pass an existing `WebSocket` instance.
+HTTP clients and WebSocket sessions share `RpcCaller` with `call` and `notify`. Each WebSocket call sends one JSON-RPC message over the connection.
 
-### Client-to-server calls
+### Client
 
-```ts
-import { newWebSocketRpcSession } from "@jmorrell/jsonrpc";
-import type { ServerApi } from "./server";
-
-const session = newWebSocketRpcSession<ServerApi>("wss://example.com/api");
-
-const result = await session.remote.add(1, 2); // 3
-```
-
-Unlike the HTTP client, each call is an individual JSON-RPC message over the persistent connection -- no batching needed.
-
-### Bidirectional RPC
-
-Both sides can call methods on each other. The client provides a local service object that the server can invoke:
+Pass a URL string or an existing `WebSocket`. Pass an optional local handler for server-to-client calls:
 
 ```ts
-import { newWebSocketRpcSession } from "@jmorrell/jsonrpc";
-import type { ServerApi, ClientApi } from "./server";
+import { createRpcHandler, newWebSocketRpcSession } from "@jmorrell/jsonrpc";
+import type { ClientContract, ServerContract } from "./contract";
 
-// Local methods the server can call on us.
-const localService: ClientApi = {
-  onEvent(event) {
-    console.log("Server pushed:", event);
+const localHandler = createRpcHandler<ClientContract>({
+  notifications: {
+    onEvent: (event) => console.log(event),
   },
-};
+});
 
-const session = newWebSocketRpcSession<ServerApi, ClientApi>("wss://example.com/api", localService);
-
-// Call the server.
-const result = await session.remote.add(1, 2);
+using session = newWebSocketRpcSession<ServerContract>("wss://example.com/api", localHandler);
+const result = await session.call("hello", { name: "World" });
 ```
 
-On the server side (Cloudflare Workers), use `newWorkersWebSocketRpcSession` to get both the HTTP `Response` and the session handle:
+### Server (Cloudflare Workers)
+
+`newWorkersWebSocketRpcSession` returns `{ ok: true, response, session }` on an upgrade request, or `{ ok: false, response }` with status `400` otherwise:
 
 ```ts
-import { newWorkersWebSocketRpcSession } from "@jmorrell/jsonrpc";
+import { createRpcHandler, newWorkersWebSocketRpcSession } from "@jmorrell/jsonrpc";
+import type { ClientContract, ServerContract } from "./contract";
+
+const serverHandler = createRpcHandler<ServerContract>({
+  methods: {
+    hello: async ({ name }) => `Hello, ${name}!`,
+  },
+});
 
 export default {
-  async fetch(request: Request) {
-    const { response, session } = newWorkersWebSocketRpcSession<ClientApi, typeof service>(
-      request,
-      service,
+  fetch(request: Request) {
+    const upgrade = newWorkersWebSocketRpcSession<ClientContract>(request, serverHandler);
+    if (!upgrade.ok) return upgrade.response;
+
+    upgrade.session.notify("onEvent", { message: "hello" });
+    upgrade.session.onClose(() => console.log("Client disconnected"));
+    return upgrade.response;
+  },
+};
+```
+
+Pass a factory function when a local handler calls back into the peer:
+
+```ts
+export default {
+  fetch(request: Request) {
+    const upgrade = newWorkersWebSocketRpcSession<ClientContract>(request, (session) =>
+      createRpcHandler<ServerContract>({
+        methods: {
+          compute: async ({ n }) => n * (await session.call("getMultiplier")),
+        },
+      }),
     );
-
-    // Push events to the client (fire-and-forget notification, no reply expected).
-    session.notify.onEvent({ message: "hello" });
-
-    // Clean up when the client disconnects.
-    session.onClose(() => {
-      console.log("Client disconnected");
-    });
-
-    return response;
+    if (!upgrade.ok) return upgrade.response;
+    return upgrade.response;
   },
 };
 ```
@@ -211,60 +211,29 @@ export default {
 ### Session lifecycle
 
 ```ts
-// Register a close handler.
 session.onClose(() => console.log("Connection closed"));
-
-// Close the session (also closes the underlying WebSocket).
 session.close();
-
-// Supports Symbol.dispose for `using` declarations.
-using session = newWebSocketRpcSession<ServerApi>("wss://example.com/api");
 ```
 
-Calling a remote method after close rejects with `"Session is closed"`. When the WebSocket drops unexpectedly, all pending calls reject and close handlers fire.
+`RpcSession` implements `Symbol.dispose` for `using` declarations. Calling a method after close rejects with `"Session is closed"`.
 
 ## Server API
 
-### `newWorkersRpcResponse(request, service, options?)`
+- `createRpcHandler<Contract>(handlers)`. Builds an `RpcHandler` from `methods` and `notifications` maps.
+- `newWorkersRpcResponse(request, handler, options?)`. Routes `POST` to HTTP batch with `Access-Control-Allow-Origin: *`, `Upgrade: websocket` to WebSocket RPC, and everything else to `400`.
+- `newHttpBatchRpcResponse(request, handler, options?)`. Returns `405` with `Allow: POST` for non-POST requests, `-32700` for invalid JSON, `204` for notification-only bodies, and `200` JSON otherwise.
+- `newWorkersWebSocketRpcResponse(request, handler?, options?)`. Handles a Cloudflare Workers WebSocket upgrade and returns a `Response`.
+- `newWorkersWebSocketRpcSession(request, handler?, options?)`. Returns `{ ok: true, response, session } | { ok: false, response }`.
+- `processRpc(body, handler, options?)` and `processSingleRequest(body, handler, options?)`. Take a parsed JSON body and return response objects, or `null` for notifications.
 
-Convenience dispatcher for Cloudflare Workers. Routes based on the request:
+### Handler options
 
-- `POST` -> HTTP batch handler (with CORS `Access-Control-Allow-Origin: *`)
-- WebSocket upgrade -> WebSocket RPC session
-- Anything else -> `400 Bad Request`
+Server handlers and `RpcSession` accept `RpcHandlerOptions`:
 
-### `newHttpBatchRpcResponse(request, service, options?)`
-
-HTTP handler. Takes a `Request`, returns a `Response`.
-
-- Non-POST requests get `405 Method Not Allowed` with `Allow: POST` header
-- Invalid JSON returns a `-32700 Parse error` response
-- Notifications return `204 No Content`
-- Everything else returns `200` with `Content-Type: application/json`
-
-CORS is out of scope -- handle preflight before calling `newHttpBatchRpcResponse`, or use `newWorkersRpcResponse` which adds a permissive CORS header.
-
-### `newWorkersWebSocketRpcResponse(request, service?, options?)`
-
-Fire-and-forget WebSocket handler for Cloudflare Workers. Creates a `WebSocketPair`, starts an RPC session as acceptor, and returns the `101` upgrade response. Use this when you don't need to call methods on the client.
-
-### `newWorkersWebSocketRpcSession(request, service?, options?)`
-
-Same as above, but returns `{ response, session }` so you can use `session.remote` to call methods on the client. See [Bidirectional RPC](#bidirectional-rpc) above.
-
-### `processRpc(body, service, options?)`
-
-Transport-agnostic core. Takes a parsed JSON body (not a `Request`), returns the response object(s) or `null` for notification-only requests. Use this if you need to handle the transport yourself.
-
-```ts
-import { processRpc } from "@jmorrell/jsonrpc";
-
-ws.on("message", async (data) => {
-  const body = JSON.parse(data);
-  const result = await processRpc(body, myService);
-  if (result !== null) ws.send(JSON.stringify(result));
-});
-```
+- `onError?: (err: RpcProtocolError) => void`. Receives protocol diagnostics.
+- `serializeError?: (error: unknown, method: string) => { code: number; message: string; data?: unknown }`. Synchronously maps thrown handler errors to JSON-RPC error objects.
+- `middleware?: <T>(context: RpcHandlerContext, next: () => Promise<T>) => Promise<T>`. Wraps single requests with `{ kind: "request", method }`, including 1-item batches, and multi-item batches with `{ kind: "batch", methods }`.
+- `paramsMode?: "any" | "named-only"`. Defaults to `"any"`. `"named-only"` rejects array params with `-32602` on requests and reports `INVALID_PARAMS` on notifications.
 
 ## Error handling
 
@@ -276,11 +245,11 @@ When a remote method returns a JSON-RPC error, the client throws an `RpcError` w
 import { RpcError } from "@jmorrell/jsonrpc";
 
 try {
-  await client.divide(1, 0);
+  await client.call("divide", { a: 1, b: 0 });
 } catch (err) {
   if (err instanceof RpcError) {
-    console.log(err.message); // "Division by zero"
-    console.log(err.code); // -32000
+    console.log(err.message);
+    console.log(err.code);
   }
 }
 ```
@@ -297,57 +266,46 @@ Internal errors follow the [spec-defined error codes](https://www.jsonrpc.org/sp
 
 ### Selecting public handler errors
 
-By default, thrown values are serialized using their `message`, numeric `code` (or
-`-32000`), and optional `data`. To control which details reach callers, provide a
-synchronous `serializeError(error, method)` callback:
+By default, thrown values serialize using their `message`, numeric `code` or `-32000`, and optional `data`. Provide a synchronous `serializeError(error, method)` callback to control which details reach callers:
 
 ```ts
 import { newWorkersRpcResponse, RpcError } from "@jmorrell/jsonrpc";
 
-return newWorkersRpcResponse(request, service, {
+return newWorkersRpcResponse(request, handler, {
   serializeError(error, method) {
     if (error instanceof RpcError) {
       return { code: error.code, message: error.message, data: error.data };
     }
     return {
       code: -32603,
-      message: "The operation could not be completed. Check its result before retrying.",
+      message: "Internal error",
     };
   },
 });
 ```
 
-This option is available on `processRpc`, HTTP handlers, `RpcSession`, and both
-WebSocket peers. It applies only to service-method failures; protocol errors keep
-their standard responses. `onError` still receives `HANDLER_ERROR` with the original
-thrown value as its `cause` before serialization. Callbacks must not throw; returning
-an error does not undo the handler's effects or make retrying safe. The application
-is responsible for selecting safe messages and data, including those on `RpcError`.
+`onError` still receives `HANDLER_ERROR` with the original thrown value as its `cause` before serialization. Callbacks must not throw. Returning an error does not undo the handler's effects or make retrying safe. The application selects safe messages and data, including those on `RpcError`.
 
 ### HTTP response failures
 
-For non-2xx HTTP responses, the fetch client throws `RpcError` with the HTTP status
-as its `code`. An `application/json` response containing a nonempty string `error`
-field supplies the message (for example, `{ "error": "Request body is too large" }`).
-Otherwise the message is `Request failed (HTTP <status>).`, even when the response
-has an empty status text. HTML, malformed JSON, and other body shapes are not used
-as messages. Every call in a rejected HTTP batch receives the same error. These
-HTTP failures do not establish whether the server executed the request.
+For non-2xx HTTP responses, the fetch client throws `RpcError` with the HTTP status as its `code`. An `application/json` response with a nonempty string `error` field supplies the message. Otherwise the message is `Request failed (HTTP <status>).`. Every call in a rejected HTTP batch receives the same error. These HTTP failures do not establish whether the server executed the request.
 
 ### `RpcProtocolError`
 
-Protocol-level issues (malformed messages, unknown response IDs, transport failures) are reported via the `onError` callback as `RpcProtocolError` instances. Each has a `code` string:
+Protocol diagnostics are reported via `onError` as `RpcProtocolError` instances with `code` and optional `method`:
 
-| Code                  | Meaning                                 |
-| --------------------- | --------------------------------------- |
-| `PARSE_ERROR`         | Malformed JSON on transport             |
-| `INVALID_MESSAGE`     | Non-object message received             |
-| `UNROUTABLE_MESSAGE`  | Message is neither request nor response |
-| `INVALID_RESPONSE`    | Response fails structural validation    |
-| `NULL_RESPONSE_ID`    | Response has null/undefined ID          |
-| `UNKNOWN_RESPONSE_ID` | No pending call for response ID         |
-| `HANDLER_ERROR`       | Service method threw                    |
-| `SEND_FAILED`         | Transport send threw                    |
+| Code                  | Meaning                                         |
+| --------------------- | ----------------------------------------------- |
+| `PARSE_ERROR`         | Malformed JSON on transport                     |
+| `INVALID_MESSAGE`     | Non-object message received                     |
+| `UNROUTABLE_MESSAGE`  | Message is neither request nor response         |
+| `INVALID_RESPONSE`    | Response fails structural validation            |
+| `INVALID_PARAMS`      | Notification params rejected by `paramsMode`    |
+| `METHOD_MISMATCH`     | Notification sent for a request/response method |
+| `NULL_RESPONSE_ID`    | Response has null or undefined ID               |
+| `UNKNOWN_RESPONSE_ID` | No pending call for response ID                 |
+| `HANDLER_ERROR`       | Service method or middleware threw              |
+| `SEND_FAILED`         | Transport send threw                            |
 
 ## License
 

@@ -1,18 +1,23 @@
 import { describe, it, expect } from "vitest";
 import * as fc from "fast-check";
-import { processRpc } from "../core.js";
-import type { JsonRpcResponse, JsonRpcErrorResponse } from "../core.js";
+import { createRpcHandler, processRpc } from "../core.js";
+import type { JsonRpcErrorResponse, JsonRpcParams, JsonRpcResponse } from "../core.js";
 
-// Service with methods that handle anything
-const service = {
-  echo(...args: any[]) {
-    return args;
+interface PropertyContract {
+  methods: {
+    echo(params?: JsonRpcParams): unknown;
+    add(params?: JsonRpcParams): number;
+    noop(params?: JsonRpcParams): void;
+  };
+}
+
+const service = createRpcHandler<PropertyContract>({
+  methods: {
+    echo: (params) => params,
+    add: (params) => (Array.isArray(params) ? Number(params[0]) + Number(params[1]) : 0),
+    noop: () => {},
   },
-  add(a: number, b: number) {
-    return a + b;
-  },
-  noop() {},
-};
+});
 
 function isValidResponse(res: unknown): res is JsonRpcResponse {
   if (typeof res !== "object" || res === null) return false;
@@ -56,6 +61,9 @@ describe("property-based tests", () => {
   });
 
   it("any valid notification produces null and executes the handler", async () => {
+    interface RecordContract {
+      notifications: { record(params?: JsonRpcParams): void };
+    }
     await fc.assert(
       fc.asyncProperty(
         fc.record({
@@ -66,14 +74,16 @@ describe("property-based tests", () => {
             fc.dictionary(fc.string(), fc.jsonValue(), { maxKeys: 3 }),
           ),
         }),
-        async (notification) => {
+        async (notif) => {
           let called = false;
-          const svc = {
-            record(..._args: unknown[]) {
-              called = true;
+          const handler = createRpcHandler<RecordContract>({
+            notifications: {
+              record: () => {
+                called = true;
+              },
             },
-          };
-          const result = await processRpc(notification, svc);
+          });
+          const result = await processRpc(notif, handler);
           expect(result).toBeNull();
           expect(called).toBe(true);
         },
@@ -135,7 +145,7 @@ describe("property-based tests", () => {
         fc.record({
           jsonrpc: fc.constant("2.0" as const),
           id: fc.oneof(fc.integer(), fc.string(), fc.constant(null)),
-          method: fc.string(), // random method names — most won't exist
+          method: fc.string(),
         }),
         async (request) => {
           const result = await processRpc(request, service);

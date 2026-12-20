@@ -1,27 +1,27 @@
 import type {
+  CallArgs,
+  JsonRpcParams,
   JsonRpcRequest,
   JsonRpcResponse,
-  NotifyMethods,
-  PromisifyMethods,
+  MethodName,
+  MethodResult,
+  NotificationName,
+  NotifyArgs,
+  RpcCaller,
+  RpcContract,
+  RpcHandler,
   RpcHandlerOptions,
 } from "./core.js";
-import {
-  isJsonRpcResponse,
-  RpcError,
-  createRequest,
-  errorResponse,
-  processRpc,
-  RESERVED_PROPS,
-} from "./core.js";
+import { createRequest, errorResponse, isJsonRpcResponse, processRpc, RpcError } from "./core.js";
 
 // --- Server: HTTP batch handler ---
 
 /**
  * HTTP wrapper around processRpc. Takes a Request, returns a Response.
  */
-export async function newHttpBatchRpcResponse<T>(
+export async function newHttpBatchRpcResponse(
   request: Request,
-  service: T,
+  handler: RpcHandler,
   options?: RpcHandlerOptions,
 ): Promise<Response> {
   if (request.method !== "POST") {
@@ -42,7 +42,7 @@ export async function newHttpBatchRpcResponse<T>(
     });
   }
 
-  const result = await processRpc(parsed, service, options);
+  const result = await processRpc(parsed, handler, options);
 
   if (result === null) {
     return new Response(null, { status: 204 });
@@ -66,10 +66,15 @@ export type RpcFetchOptions = {
 
 export type RpcClientOptions =
   | string
-  | ((RpcFetchOptions | { transport: RpcRequestFn }) & {
+  | (RpcFetchOptions & { transport?: never })
+  | {
+      transport: RpcRequestFn;
+      url?: never;
       getHeaders?: never;
-    })
-  | (RpcFetchOptions & { transport?: never });
+    };
+
+export type HttpBatchRpcSession<TRemote extends RpcContract<TRemote> = Record<never, never>> =
+  RpcCaller<TRemote> & Disposable;
 
 /**
  * Create a fetch-based RpcRequestFn.
@@ -91,15 +96,15 @@ function fetchTransport(options: RpcFetchOptions): RpcRequestFn {
       if (
         res.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() === "application/json"
       ) {
-        const body: unknown = await res.json().catch(() => null);
+        const errorBody: unknown = await res.json().catch(() => null);
         if (
-          typeof body === "object" &&
-          body !== null &&
-          "error" in body &&
-          typeof body.error === "string" &&
-          body.error.trim()
+          typeof errorBody === "object" &&
+          errorBody !== null &&
+          "error" in errorBody &&
+          typeof errorBody.error === "string" &&
+          errorBody.error.trim()
         ) {
-          message = body.error;
+          message = errorBody.error;
         }
       }
       throw new RpcError(message, res.status);
@@ -110,24 +115,24 @@ function fetchTransport(options: RpcFetchOptions): RpcRequestFn {
 
 type PendingCall = {
   id: number | string;
-  resolve: (value: unknown) => void;
+  resolve: (value: any) => void;
   reject: (reason: unknown) => void;
 };
 
 /**
  * Create a typed JSON-RPC 2.0 client with auto-batching over HTTP.
  */
-export function newHttpBatchRpcSession<T extends object>(
+export function newHttpBatchRpcSession<TRemote extends RpcContract<TRemote> = Record<never, never>>(
   options: RpcClientOptions,
-): Omit<PromisifyMethods<T>, "notify"> & { readonly notify: NotifyMethods<T> } & Disposable {
+): HttpBatchRpcSession<TRemote> {
   let transport: RpcRequestFn;
 
   if (typeof options === "string") {
     transport = fetchTransport({ url: options });
-  } else if ("transport" in options && options.transport) {
+  } else if ("transport" in options && options.transport !== undefined) {
     transport = options.transport;
   } else {
-    transport = fetchTransport(options as RpcFetchOptions);
+    transport = fetchTransport(options);
   }
 
   let nextId = 1;
@@ -158,7 +163,7 @@ export function newHttpBatchRpcSession<T extends object>(
       const responseText = await transport(body);
       if (calls.length === 0) return;
 
-      const parsed = JSON.parse(responseText);
+      const parsed: unknown = JSON.parse(responseText);
 
       if (isSingleRequest) {
         const call = calls[0];
@@ -196,8 +201,8 @@ export function newHttpBatchRpcSession<T extends object>(
 
         const responseMap = new Map<string | number, JsonRpcResponse>();
         for (const res of parsed) {
-          if (isJsonRpcResponse(res)) {
-            responseMap.set(res.id as string | number, res);
+          if (isJsonRpcResponse(res) && res.id !== null) {
+            responseMap.set(res.id, res);
           }
         }
 
@@ -222,42 +227,28 @@ export function newHttpBatchRpcSession<T extends object>(
     }
   }
 
-  const notifyProxy = new Proxy({} as NotifyMethods<T>, {
-    get(_target, prop) {
-      if (typeof prop === "symbol") return undefined;
-      if (RESERVED_PROPS.has(prop)) return undefined;
-
-      return (...args: unknown[]): void => {
-        const req = createRequest(prop, args);
-        pendingRequests.push(req);
+  return {
+    call<K extends MethodName<TRemote>>(
+      method: K,
+      ...args: CallArgs<TRemote, K>
+    ): Promise<MethodResult<TRemote, K>> {
+      const id = nextId++;
+      const req = createRequest(method, args[0] as JsonRpcParams | undefined, () => id);
+      pendingRequests.push(req);
+      return new Promise<MethodResult<TRemote, K>>((resolve, reject) => {
+        pendingCalls.push({ id, resolve, reject });
         scheduleFlush();
-      };
+      });
     },
-  });
 
-  return new Proxy(
-    {},
-    {
-      get(_target, prop) {
-        if (prop === Symbol.dispose) {
-          return () => {};
-        }
-        if (typeof prop === "symbol") return undefined;
-        if (RESERVED_PROPS.has(prop as string)) return undefined;
-        if (prop === "notify") return notifyProxy;
-
-        return (...args: unknown[]) => {
-          const id = nextId++;
-          const req = createRequest(prop as string, args, () => id);
-          pendingRequests.push(req);
-          return new Promise((resolve, reject) => {
-            pendingCalls.push({ id, resolve, reject });
-            scheduleFlush();
-          });
-        };
-      },
+    notify<K extends NotificationName<TRemote>>(method: K, ...args: NotifyArgs<TRemote, K>): void {
+      const req = createRequest(method, args[0] as JsonRpcParams | undefined);
+      pendingRequests.push(req);
+      scheduleFlush();
     },
-  ) as Omit<PromisifyMethods<T>, "notify"> & { readonly notify: NotifyMethods<T> } & Disposable;
+
+    [Symbol.dispose](): void {},
+  };
 }
 
 export { RpcError } from "./core.js";
