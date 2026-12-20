@@ -1,25 +1,24 @@
-import { newHttpBatchRpcSession, newWebSocketRpcSession, RpcSession } from "@jmorrell/jsonrpc";
-// Note: we import the API type defined on the server so we can typecheck against it on the client
+import { newHttpBatchRpcSession, newWebSocketRpcSession } from "@jmorrell/jsonrpc";
+import type { RpcCaller, RpcSession } from "@jmorrell/jsonrpc";
+// Import the pure-type contract defined on the server for end-to-end type safety.
 import type { Api } from "../../src/worker";
 import "./style.css";
 
 // ── Transport switching ──
 
 type Transport = "http" | "websocket";
-type ApiProxy = {
-  [K in keyof Api]: (...args: Parameters<Api[K]>) => Promise<ReturnType<Api[K]>>;
-};
+type Method = keyof Api["methods"];
 
 let currentTransport: Transport = "http";
-let wsSession: RpcSession<Api, Record<string, never>> | null = null;
+let wsSession: RpcSession<Api> | null = null;
 let ws: WebSocket | null = null;
 
-function getApi(): ApiProxy {
+function getApi(): RpcCaller<Api> {
   if (currentTransport === "http") {
     // Fresh session each time so synchronous calls get auto-batched together
     return newHttpBatchRpcSession<Api>("/api");
   }
-  return wsSession!.remote as unknown as ApiProxy;
+  return wsSession!;
 }
 
 function connectWebSocket() {
@@ -57,21 +56,43 @@ function switchTransport(t: Transport) {
 
 // ── Call a single method ──
 
-async function callMethod(method: string) {
+async function callMethod(method: Method) {
   const container = $(`${method}-result`);
   resetCapture();
 
   const api = getApi();
-  const params = paramReaders[method]();
   const t0 = performance.now();
 
   try {
-    await (api as any)[method](...params);
+    await invokeFromInputs(api, method);
     const ms = performance.now() - t0;
     renderExchange(container, lastSent(), lastReceived(), ms, httpPostCount);
   } catch {
     const ms = performance.now() - t0;
     renderExchange(container, lastSent(), lastReceived(), ms, httpPostCount);
+  }
+}
+
+function invokeFromInputs(api: RpcCaller<Api>, method: Method): Promise<unknown> {
+  switch (method) {
+    case "add":
+      return api.call("add", [Number(inputVal("add-a")), Number(inputVal("add-b"))]);
+    case "multiply":
+      return api.call("multiply", [Number(inputVal("multiply-a")), Number(inputVal("multiply-b"))]);
+    case "greet":
+      return api.call("greet", { name: inputVal("greet-name") });
+    case "now":
+      return api.call("now");
+    case "echo": {
+      let payload: unknown[];
+      try {
+        const parsed: unknown = JSON.parse(inputVal("echo-args"));
+        payload = Array.isArray(parsed) ? parsed : [parsed];
+      } catch {
+        payload = ["(invalid JSON)"];
+      }
+      return api.call("echo", payload);
+    }
   }
 }
 
@@ -87,11 +108,11 @@ async function runBatch() {
   const api = getApi();
 
   const [sum, product, greeting, time, echoed] = await Promise.all([
-    api.add(10, 20),
-    api.multiply(3, 14),
-    api.greet("Batch"),
-    api.now(),
-    api.echo("hello", 42, true),
+    api.call("add", [10, 20]),
+    api.call("multiply", [3, 14]),
+    api.call("greet", { name: "Batch" }),
+    api.call("now"),
+    api.call("echo", ["hello", 42, true]),
   ]);
 
   const ms = performance.now() - t0;
@@ -116,11 +137,11 @@ async function runMultiple() {
   const api = getApi();
 
   const [sum, product, greeting, time, echoed] = await Promise.all([
-    api.add(10, 20),
-    api.multiply(3, 14),
-    api.greet("WebSocket"),
-    api.now(),
-    api.echo("hello", 42, true),
+    api.call("add", [10, 20]),
+    api.call("multiply", [3, 14]),
+    api.call("greet", { name: "WebSocket" }),
+    api.call("now"),
+    api.call("echo", ["hello", 42, true]),
   ]);
 
   const ms = performance.now() - t0;
@@ -132,7 +153,7 @@ async function runMultiple() {
   $("multi-values").style.display = "block";
 }
 
-// ── Plumbing (DOM helpers, interceptors, param readers) ──
+// ── Plumbing (DOM helpers, interceptors) ──
 
 function $(id: string): HTMLElement {
   return document.getElementById(id)!;
@@ -141,20 +162,6 @@ function $(id: string): HTMLElement {
 function inputVal(id: string): string {
   return ($(id) as HTMLInputElement).value;
 }
-
-const paramReaders: Record<string, () => unknown[]> = {
-  add: () => [Number(inputVal("add-a")), Number(inputVal("add-b"))],
-  multiply: () => [Number(inputVal("multiply-a")), Number(inputVal("multiply-b"))],
-  greet: () => [inputVal("greet-name")],
-  now: () => [],
-  echo: () => {
-    try {
-      return JSON.parse(inputVal("echo-args"));
-    } catch {
-      return ["(invalid JSON)"];
-    }
-  },
-};
 
 function renderExchange(
   container: HTMLElement,

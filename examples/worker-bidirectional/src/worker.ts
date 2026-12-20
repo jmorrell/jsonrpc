@@ -1,6 +1,7 @@
-import { newWorkersWebSocketRpcSession } from "@jmorrell/jsonrpc";
+import { createRpcHandler, newWorkersWebSocketRpcSession } from "@jmorrell/jsonrpc";
+import type { JsonRpcParams } from "@jmorrell/jsonrpc";
 
-// ── Shared types (imported by the client for type safety) ──
+// ── Shared pure-type contracts (imported by the client for type safety) ──
 
 export type AuditEvent = {
   timestamp: string;
@@ -9,17 +10,21 @@ export type AuditEvent = {
   result: unknown;
 };
 
-export type ServerApi = {
-  add(a: number, b: number): number;
-  multiply(a: number, b: number): number;
-  greet(name: string): string;
-  now(): string;
-  echo(...args: unknown[]): unknown[];
-};
+export interface ServerApi {
+  methods: {
+    add(params: [number, number]): Promise<number>;
+    multiply(params: [number, number]): Promise<number>;
+    greet(params: { name: string }): Promise<string>;
+    now(): Promise<string>;
+    echo(params: JsonRpcParams): Promise<unknown>;
+  };
+}
 
-export type ClientApi = {
-  onEvent(event: AuditEvent): void;
-};
+export interface ClientApi {
+  notifications: {
+    onEvent(event: AuditEvent): void;
+  };
+}
 
 // ── Durable Object: pure WebSocket broadcast hub ──
 // Accepts WebSocket connections. Any message sent to it gets
@@ -32,7 +37,7 @@ interface Env {
 export class AuditLog implements DurableObject {
   private connections = new Set<WebSocket>();
 
-  constructor(private state: DurableObjectState) {}
+  constructor(_state: DurableObjectState) {}
 
   async fetch(request: Request): Promise<Response> {
     if (request.headers.get("Upgrade") !== "websocket") {
@@ -108,79 +113,78 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === "/api") {
-      // Connect to the singleton broadcast hub
-      const doStub = env.AUDIT_LOG.get(env.AUDIT_LOG.idFromName("singleton"));
-      const auditLog = await connectAuditLog(doStub);
+      let auditLog: Awaited<ReturnType<typeof connectAuditLog>> | undefined;
 
-      // Service methods execute in the Worker, then publish an event
-      // through the DO so every connected client sees it.
-      const service = {
-        async add(a: number, b: number) {
-          const result = a + b;
-          auditLog.publish({
-            timestamp: new Date().toISOString(),
-            method: "add",
-            args: [a, b],
-            result,
-          });
-          return result;
+      const handler = createRpcHandler<ServerApi>({
+        methods: {
+          add: async ([a, b]) => {
+            const result = a + b;
+            auditLog?.publish({
+              timestamp: new Date().toISOString(),
+              method: "add",
+              args: [a, b],
+              result,
+            });
+            return result;
+          },
+          multiply: async ([a, b]) => {
+            const result = a * b;
+            auditLog?.publish({
+              timestamp: new Date().toISOString(),
+              method: "multiply",
+              args: [a, b],
+              result,
+            });
+            return result;
+          },
+          greet: async ({ name }) => {
+            const result = `Hello, ${name}!`;
+            auditLog?.publish({
+              timestamp: new Date().toISOString(),
+              method: "greet",
+              args: [name],
+              result,
+            });
+            return result;
+          },
+          now: async () => {
+            const result = new Date().toISOString();
+            auditLog?.publish({
+              timestamp: new Date().toISOString(),
+              method: "now",
+              args: [],
+              result,
+            });
+            return result;
+          },
+          echo: async (params) => {
+            auditLog?.publish({
+              timestamp: new Date().toISOString(),
+              method: "echo",
+              args: [params],
+              result: params,
+            });
+            return params;
+          },
         },
-        async multiply(a: number, b: number) {
-          const result = a * b;
-          auditLog.publish({
-            timestamp: new Date().toISOString(),
-            method: "multiply",
-            args: [a, b],
-            result,
-          });
-          return result;
-        },
-        async greet(name: string) {
-          const result = `Hello, ${name}!`;
-          auditLog.publish({
-            timestamp: new Date().toISOString(),
-            method: "greet",
-            args: [name],
-            result,
-          });
-          return result;
-        },
-        async now() {
-          const result = new Date().toISOString();
-          auditLog.publish({
-            timestamp: new Date().toISOString(),
-            method: "now",
-            args: [],
-            result,
-          });
-          return result;
-        },
-        async echo(...args: unknown[]) {
-          auditLog.publish({
-            timestamp: new Date().toISOString(),
-            method: "echo",
-            args,
-            result: args,
-          });
-          return args;
-        },
-      };
-
-      // Set up bidirectional RPC with the client
-      const { response, session } = newWorkersWebSocketRpcSession<ClientApi, typeof service>(
-        request,
-        service,
-      );
-
-      // Forward audit events from the DO to this client
-      const subId = auditLog.subscribe((event) => {
-        session.remote.onEvent(event).catch(() => auditLog.cancelSubscription(subId));
       });
 
-      // Clean up the subscription when the WebSocket disconnects
-      session.onClose(() => auditLog.cancelSubscription(subId));
+      // Upgrade first so non-WebSocket requests return 400 before connecting to the DO.
+      const upgrade = newWorkersWebSocketRpcSession<ClientApi>(request, handler);
+      if (!upgrade.ok) return upgrade.response;
 
-      return response;
+      const doStub = env.AUDIT_LOG.get(env.AUDIT_LOG.idFromName("singleton"));
+      auditLog = await connectAuditLog(doStub);
+
+      // Forward audit events from the DO as fire-and-forget notifications.
+      const subId = auditLog.subscribe((event) => {
+        upgrade.session.notify("onEvent", event);
+      });
+
+      // Clean up the subscription when the WebSocket disconnects.
+      upgrade.session.onClose(() => auditLog?.cancelSubscription(subId));
+
+      return upgrade.response;
     }
 
     return new Response("Not found", { status: 404 });

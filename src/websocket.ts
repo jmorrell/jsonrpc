@@ -1,6 +1,15 @@
 import { RpcSession } from "./session.js";
-import type { RpcTransport } from "./session.js";
-import type { RpcHandlerOptions } from "./core.js";
+import type { RpcHandlerInput, RpcSessionOptions, RpcTransport } from "./session.js";
+import type { RpcContract, RpcHandler, RpcHandlerOptions } from "./core.js";
+
+export type WorkersWebSocketRpcResult<TRemote extends RpcContract<TRemote> = Record<never, never>> =
+  | { readonly ok: true; readonly response: Response; readonly session: RpcSession<TRemote> }
+  | { readonly ok: false; readonly response: Response };
+
+export type RpcWebSocketOptions<TRemote extends RpcContract<TRemote> = Record<never, never>> = Omit<
+  RpcSessionOptions<TRemote>,
+  "role"
+>;
 
 /**
  * Adapt a WebSocket to the RpcTransport interface.
@@ -56,57 +65,41 @@ export function createWebSocketTransport(ws: WebSocket): RpcTransport {
  * newWorkersWebSocketRpcSession instead.
  *
  * @param request - The HTTP request with Upgrade header
- * @param service - The service object with methods to expose (optional)
+ * @param handler - Optional server RPC handler
  * @param options - RPC handler options
  * @returns A 101 Response with the client WebSocket, or 400 for non-upgrade
  */
-export function newWorkersWebSocketRpcResponse<TLocal extends object>(
+export function newWorkersWebSocketRpcResponse(
   request: Request,
-  service?: TLocal,
+  handler?: RpcHandler,
   options?: RpcHandlerOptions,
 ): Response {
-  const { response } = newWorkersWebSocketRpcSession(request, service, options);
-  return response;
+  return newWorkersWebSocketRpcSession(request, handler, options).response;
 }
 
 /**
- * Handle a WebSocket upgrade request in Cloudflare Workers, returning
- * both the Response and the RPC session for bidirectional communication.
+ * Handle a WebSocket upgrade request in Cloudflare Workers, returning a
+ * discriminated union with either `{ ok: true, response, session }` for an
+ * upgraded connection or `{ ok: false, response }` (400) for non-upgrade requests.
  *
- * Use session.remote to call methods on the client. Use session.onClose()
- * to register cleanup when the connection drops.
- *
- * For fire-and-forget (no bidirectional calls), use newWorkersWebSocketRpcResponse instead.
- *
- * @param request - The HTTP request with Upgrade header
- * @param service - The service object with methods to expose (optional)
- * @param options - RPC handler options
- * @returns An object with the Response and the RPC session
+ * Use `session.call("name", params)` or `session.notify("name", params)` to invoke
+ * remote contract entries. Pass a `(session) => createRpcHandler(...)` factory when
+ * local handlers need to call back into the peer without a TDZ variable.
  */
 export function newWorkersWebSocketRpcSession<
-  TRemote extends object = Record<string, never>,
-  TLocal extends object = Record<string, never>,
+  TRemote extends RpcContract<TRemote> = Record<never, never>,
 >(
   request: Request,
-  service?: TLocal,
-  options?: RpcHandlerOptions,
-): { response: Response; session: RpcSession<TRemote, TLocal> } {
+  handler?: RpcHandlerInput<TRemote>,
+  options?: RpcWebSocketOptions<TRemote>,
+): WorkersWebSocketRpcResult<TRemote> {
   if (request.headers.get("Upgrade") !== "websocket") {
-    const response = new Response("Expected WebSocket upgrade", {
-      status: 400,
-    });
-    // Return a dead session that rejects all calls
-    const noop: RpcTransport = {
-      send() {},
-      onMessage() {},
-      onClose() {},
-      close() {},
+    return {
+      ok: false,
+      response: new Response("Expected WebSocket upgrade", {
+        status: 400,
+      }),
     };
-    const session = new RpcSession<TRemote, TLocal>(noop, {} as TLocal, {
-      role: "acceptor",
-    });
-    session.close();
-    return { response, session };
   }
 
   const pair = new WebSocketPair();
@@ -122,13 +115,13 @@ export function newWorkersWebSocketRpcSession<
   });
 
   const transport = createWebSocketTransport(server);
-  const session = new RpcSession<TRemote, TLocal>(transport, service ?? ({} as TLocal), {
+  const session = new RpcSession<TRemote>(transport, handler, {
     ...options,
     role: "acceptor",
   });
 
   const response = new Response(null, { status: 101, webSocket: client });
-  return { response, session };
+  return { ok: true, response, session };
 }
 
 /**
@@ -136,22 +129,19 @@ export function newWorkersWebSocketRpcSession<
  * Accepts a WebSocket URL (string) or an existing WebSocket instance.
  *
  * @param ws - Either a URL string to connect to, or an existing WebSocket instance
- * @param localFunctions - Optional service object for server-to-client calls (bidirectional)
- * @param options - RPC session options
- * @returns An RPC session with remote proxy, onClose, close, and Symbol.dispose
+ * @param handler - Optional handler (or factory) for server-to-client calls (bidirectional)
+ * @param options - RPC session options (excluding role)
+ * @returns An RPC session with call, notify, onClose, close, and Symbol.dispose
  */
-export function newWebSocketRpcSession<
-  TRemote extends object,
-  TLocal extends object = Record<string, never>,
->(
+export function newWebSocketRpcSession<TRemote extends RpcContract<TRemote> = Record<never, never>>(
   ws: WebSocket | string,
-  localFunctions?: TLocal,
-  options?: RpcHandlerOptions,
-): RpcSession<TRemote, TLocal> {
+  handler?: RpcHandlerInput<TRemote>,
+  options?: RpcWebSocketOptions<TRemote>,
+): RpcSession<TRemote> {
   const socket = typeof ws === "string" ? new WebSocket(ws) : ws;
   const transport = createWebSocketTransport(socket);
 
-  return new RpcSession<TRemote, TLocal>(transport, localFunctions ?? ({} as TLocal), {
+  return new RpcSession<TRemote>(transport, handler, {
     ...options,
     role: "initiator",
   });

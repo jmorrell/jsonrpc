@@ -1,10 +1,5 @@
-import { describe, it, expect, vi } from "vitest";
-import {
-  newWorkersWebSocketRpcResponse,
-  newWorkersWebSocketRpcSession,
-  newWebSocketRpcSession,
-  createWebSocketTransport,
-} from "../websocket.js";
+import { describe, it, expect } from "vitest";
+import { newWorkersWebSocketRpcResponse, newWorkersWebSocketRpcSession } from "../websocket.js";
 
 describe("WebSocket transport and RPC", () => {
   describe("newWorkersWebSocketRpcResponse", () => {
@@ -24,29 +19,13 @@ describe("WebSocket transport and RPC", () => {
   });
 
   describe("newWorkersWebSocketRpcSession", () => {
-    it("should return 400 response for non-upgrade requests", () => {
+    it("should return { ok: false, response: 400 } for non-upgrade requests without a session", () => {
       const request = new Request("http://example.com", { method: "GET" });
-      const { response } = newWorkersWebSocketRpcSession(request);
+      const result = newWorkersWebSocketRpcSession(request);
 
-      expect(response.status).toBe(400);
-    });
-
-    it("should return a closed session that allows dispose/close on non-upgrade requests", () => {
-      const request = new Request("http://example.com", { method: "GET" });
-      const { session } = newWorkersWebSocketRpcSession(request);
-
-      // dispose and close should be no-ops, not throw
-      expect(() => session[Symbol.dispose]()).not.toThrow();
-      expect(() => session.close()).not.toThrow();
-    });
-
-    it("should return a closed session that rejects calls for non-upgrade requests", async () => {
-      const request = new Request("http://example.com", { method: "GET" });
-      const { session } = newWorkersWebSocketRpcSession<{ add(a: number, b: number): number }>(
-        request,
-      );
-
-      await expect(session.remote.add(1, 2)).rejects.toThrow();
+      expect(result.ok).toBe(false);
+      expect(result.response.status).toBe(400);
+      expect("session" in result).toBe(false);
     });
   });
 });

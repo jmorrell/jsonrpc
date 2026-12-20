@@ -2,38 +2,32 @@
 
 Bidirectional WebSocket RPC with a Durable Object audit log.
 
-We have a bidirectional RPC implementation, so we should use it, right?
+This demo has the server pushing notifications to the client. Each call on the
+server publishes an event through a Durable Object so every connected tab sees
+it.
 
-This demo has the server invoking remote methods on the client. Each call
-on the server emits an event to the client.
+Open the page in two browser tabs and watch events from one tab appear in the
+other.
 
-It's worth calling out that you likely need some centralized state with this
-approach. A worker connected via a websocket could work in theory in that it
-can respond to requests coming in over the same connection. However if you have
-multiple sessions per user (think multiple tabs, or a desktop or mobile app) you
-likely want to send those requests to every session for a particular user.
+## Setting up a bidirectional WebSocket RPC session
 
-The best way to do that is a Durable Object. This demo app gives an example. Open
-the page in two browser tabs and watch events from one tab appear in the other.
-
-## Setting up a bi-directional WebSocket RPC session
-
-The main difference between this example and `worker-basic` is that we're explicitly setting up a bi-directional WebSocket RPC session with `newWorkersWebSocketRpcSession`. This returns the upgrade response and an `RpcSession`. Use `session.remote` to call methods on the client, and `session.onClose()` to clean up when the connection drops.
+Use `newWorkersWebSocketRpcSession` to handle upgrades and get a typed
+`RpcSession`. Narrow on `upgrade.ok`, then use `upgrade.session.notify` to push
+events to the client and `upgrade.session.onClose()` to clean up on disconnect.
 
 ```ts
-// Set up bidirectional RPC with the client
-const { response, session } = newWorkersWebSocketRpcSession<ClientApi, typeof service>(
-  request,
-  service,
-);
+const upgrade = newWorkersWebSocketRpcSession<ClientApi>(request, handler);
+if (!upgrade.ok) return upgrade.response;
 
-// Call methods on the client
-session.remote.onEvent(event);
+// Push notifications to the client
+upgrade.session.notify("onEvent", event);
 
 // Clean up when the WebSocket disconnects
-session.onClose(() => {
+upgrade.session.onClose(() => {
   /* ... */
 });
+
+return upgrade.response;
 ```
 
 ## Running
@@ -55,7 +49,7 @@ Open http://localhost:8787.
 
 ```
 src/worker.ts          Worker + AuditLog Durable Object
-web/src/app.ts         Client - bidirectional RPC with onEvent handler
+web/src/app.ts         Client - bidirectional RPC with onEvent notification handler
 web/src/style.css      Styles (two-column layout)
 web/index.html         Vite entry point
 web/vite.config.ts     Aliases @jmorrell/jsonrpc to the local dist build
@@ -63,11 +57,11 @@ web/vite.config.ts     Aliases @jmorrell/jsonrpc to the local dist build
 
 ## What it demonstrates
 
-- **Bidirectional RPC** — the server calls `onEvent()` on the client, not just
-  the other way around.
-- **newWorkersWebSocketRpcSession** — returns both the upgrade `Response` and an
-  `RpcSession` for calling back into the client and handling disconnect cleanup.
-- **newWebSocketRpcSession with local service** — the second type parameter and
-  service object register methods the server can invoke.
-- **Durable Object** — a singleton DO manages all WebSocket sessions and
-  broadcasts events, so every connected tab sees every call.
+- **Bidirectional RPC**. The server sends `onEvent` notifications to every
+  connected client.
+- **`newWorkersWebSocketRpcSession`**. Returns `{ ok: true, response, session }`
+  on upgrade or `{ ok: false, response }` with status `400` otherwise.
+- **`newWebSocketRpcSession` with local handler**. Registers a client-side
+  `createRpcHandler<ClientApi>` for incoming server notifications.
+- **Durable Object**. A singleton DO manages all WebSocket sessions and
+  broadcasts events so every connected tab sees every call.
