@@ -116,15 +116,15 @@ export default {
 };
 ```
 
-Pass inline plain object literals to `createRpcHandler` so TypeScript checks that every contract entry has a handler and rejects extra keys at compile time. Because contracts are pure types with no runtime schema, every own function on the `methods` and `notifications` objects is registered at runtime, and class instances are rejected. At runtime the server enforces method vs. notification kind and returns `-32601` for unknown names.
+Pass inline plain object literals to `createRpcHandler` so TypeScript checks that every contract entry has a handler and rejects extra keys at compile time. Because contracts are pure types with no runtime schema, `createRpcHandler` registers every own function on the `methods` and `notifications` objects at runtime and rejects class instances. At runtime the server enforces the split between methods and notifications and returns `-32601` for unknown names.
 
 ## JSON-RPC spec support
 
 This library implements the [JSON-RPC 2.0 Specification](https://www.jsonrpc.org/specification):
 
 - **Named and positional parameters.** Object params (`{ name: "World" }`) and array params (`[1, 2]`) pass directly as the handler's single parameter, and omitted params invoke the handler with no arguments. Set `paramsMode: "named-only"` to reject array params with `-32602`.
-- **Notifications.** Requests without an `id` execute matching notification handlers and produce no response (`processRpc` returns `null`, HTTP returns `204 No Content`, WebSocket sends nothing). Sending a notification for a request/response method drops it and reports `METHOD_MISMATCH` to `onError`; sending a request with an `id` for a notification returns `-32601`.
-- **Batches.** Mixed batches of requests and notifications execute concurrently. They return responses only for non-notification items, or `null` (HTTP `204`) if every item is a notification.
+- **Notifications.** Requests without an `id` execute matching notification handlers and produce no response. `processRpc` returns `null`, HTTP returns `204 No Content`, and WebSocket sends nothing. Sending a notification for a request/response method drops it and reports `METHOD_MISMATCH` to `onError`. Sending a request with an `id` for a notification returns `-32601`.
+- **Batches.** Mixed batches of requests and notifications execute concurrently. They return responses only for non-notification items, or `null` and HTTP `204` if every item is a notification.
 
 ## HTTP client API
 
