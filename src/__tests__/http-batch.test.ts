@@ -1,11 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { createRpcHandler } from "../core.js";
-import {
-  newHttpBatchRpcSession,
-  newHttpBatchRpcResponse,
-  RpcError,
-  RpcProtocolError,
-} from "../http-batch.js";
+import { newHttpBatchRpcSession, newHttpBatchRpcResponse, RpcError } from "../http-batch.js";
 import type { RpcRequestFn } from "../http-batch.js";
 
 // --- Helpers ---
@@ -212,79 +207,6 @@ describe("newHttpBatchRpcSession batching", () => {
     const pB = client.call("b");
     await expect(pA).rejects.toThrow(RpcError);
     await expect(pB).rejects.toThrow(RpcError);
-  });
-
-  it("decodes valid responses and rejects invalid responses via resultDecoders", async () => {
-    interface GetCountContract {
-      methods: { getCount(): number };
-    }
-    let nextResult: unknown = 7;
-    const transport: RpcRequestFn = vi.fn(async (body: string) => {
-      const req = JSON.parse(body);
-      return JSON.stringify({ jsonrpc: "2.0", id: req.id, result: nextResult });
-    });
-
-    const client = newHttpBatchRpcSession<GetCountContract>({
-      transport,
-      resultDecoders: {
-        getCount: (input) =>
-          typeof input === "number"
-            ? { ok: true, value: input * 2 }
-            : { ok: false, message: "Expected number" },
-      },
-    });
-    expect(await client.call("getCount")).toBe(14);
-
-    nextResult = "not-a-number";
-    await expect(client.call("getCount")).rejects.toSatisfy(
-      (err: unknown) =>
-        err instanceof RpcProtocolError &&
-        err.code === "INVALID_RESPONSE" &&
-        err.method === "getCount" &&
-        err.message === "Expected number",
-    );
-  });
-
-  it("isolates a throwing resultDecoder to that call without rejecting batch siblings", async () => {
-    const decoderBoom = new Error("decoder threw");
-    const transport: RpcRequestFn = vi.fn(async (body: string) => {
-      const reqs = JSON.parse(body);
-      return JSON.stringify(
-        reqs.map((r: any) => ({ jsonrpc: "2.0", id: r.id, result: `ok-${r.method}` })),
-      );
-    });
-
-    const client = newHttpBatchRpcSession<AbContract>({
-      transport,
-      resultDecoders: {
-        a: () => {
-          throw decoderBoom;
-        },
-      },
-    });
-
-    const [rA, rB] = await Promise.allSettled([client.call("a"), client.call("b")]);
-    expect(rA.status).toBe("rejected");
-    if (rA.status === "rejected") {
-      expect(rA.reason).toBeInstanceOf(RpcProtocolError);
-      expect(rA.reason).toMatchObject({
-        code: "INVALID_RESPONSE",
-        method: "a",
-        message: "decoder threw",
-        cause: decoderBoom,
-      });
-    }
-    expect(rB).toEqual({ status: "fulfilled", value: "ok-b" });
-  });
-
-  it("rejects non-function resultDecoders at construction time", () => {
-    const { transport } = mockTransport();
-    expect(() =>
-      newHttpBatchRpcSession<AbContract>({
-        transport,
-        resultDecoders: { a: "not-a-fn" as any },
-      }),
-    ).toThrow(/must be a function/);
   });
 });
 

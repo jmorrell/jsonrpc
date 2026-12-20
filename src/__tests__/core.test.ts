@@ -8,7 +8,7 @@ import {
   RpcError,
   RpcProtocolError,
 } from "../core.js";
-import type { Decoder, JsonRpcResponse, RpcCaller, RpcHandlerContext } from "../core.js";
+import type { JsonRpcResponse, RpcCaller, RpcHandlerContext } from "../core.js";
 import { newHttpBatchRpcSession } from "../http-batch.js";
 import { newWebSocketRpcSession, newWorkersWebSocketRpcSession } from "../websocket.js";
 
@@ -266,23 +266,6 @@ describe("createRpcHandler", () => {
     expect(() => createRpcHandler<Simple>({ methods: new ServiceImpl() })).toThrow(
       /plain object, not a class instance/,
     );
-  });
-
-  it("rejects unknown or non-function decoders at runtime", () => {
-    interface Simple {
-      methods: { ping(): string };
-    }
-    expect(() =>
-      createRpcHandler<Simple>({ methods: { ping: () => "pong" } }, {
-        decoders: { nonexistent: () => ({ ok: true, value: undefined }) },
-      } as any),
-    ).toThrow(/unregistered/);
-
-    expect(() =>
-      createRpcHandler<Simple>({ methods: { ping: () => "pong" } }, {
-        decoders: { ping: "not-a-fn" },
-      } as any),
-    ).toThrow(/must be a function/);
   });
 });
 
@@ -595,119 +578,9 @@ describe("processRpc notifications and kind enforcement", () => {
   });
 });
 
-// --- Optional decoders & paramsMode ---
+// --- paramsMode ---
 
-describe("decoders and paramsMode", () => {
-  it("transforms valid params before calling the handler", async () => {
-    interface C {
-      methods: { trimName(params: { name: string }): string };
-    }
-    const decodeName: Decoder<{ name: string }> = (input) => {
-      if (typeof input !== "object" || input === null || Array.isArray(input)) {
-        return { ok: false, message: "Expected object" };
-      }
-      if (!("name" in input) || typeof input.name !== "string") {
-        return { ok: false, message: "Expected name string" };
-      }
-      return { ok: true, value: { name: input.name.trim() } };
-    };
-    const handler = createRpcHandler<C>(
-      { methods: { trimName: ({ name }) => `Hi ${name}` } },
-      { decoders: { trimName: decodeName } },
-    );
-    const result = await processRpc(
-      { jsonrpc: "2.0", id: 1, method: "trimName", params: { name: "  Ada  " } },
-      handler,
-    );
-    expect(result).toEqual({ jsonrpc: "2.0", id: 1, result: "Hi Ada" });
-  });
-
-  it("returns -32602 (or custom code/data) without firing HANDLER_ERROR when decoder fails", async () => {
-    const fn = vi.fn();
-    const onError = vi.fn();
-    interface C {
-      methods: { validated(params: { count: number }): number };
-    }
-    const handler = createRpcHandler<C>(
-      { methods: { validated: fn } },
-      {
-        decoders: {
-          validated: (input) => {
-            if (typeof input !== "object" || input === null || Array.isArray(input)) {
-              return {
-                ok: false,
-                message: "Expected object",
-                code: -32600,
-                data: { field: "params" },
-              };
-            }
-            if (!("count" in input) || typeof input.count !== "number") {
-              return { ok: false, message: "count must be a number" };
-            }
-            return { ok: true, value: { count: input.count } };
-          },
-        },
-      },
-    );
-
-    const r1 = await processRpc({ jsonrpc: "2.0", id: 1, method: "validated" }, handler, {
-      onError,
-    });
-    expect(r1).toEqual({
-      jsonrpc: "2.0",
-      id: 1,
-      error: { code: -32600, message: "Expected object", data: { field: "params" } },
-    });
-
-    const r2 = await processRpc(
-      { jsonrpc: "2.0", id: 2, method: "validated", params: { count: "bad" } },
-      handler,
-      { onError },
-    );
-    expect(r2).toEqual({
-      jsonrpc: "2.0",
-      id: 2,
-      error: { code: -32602, message: "count must be a number" },
-    });
-
-    expect(fn).not.toHaveBeenCalled();
-    expect(onError).not.toHaveBeenCalled();
-  });
-
-  it("reports INVALID_PARAMS and returns null when notification decoder fails", async () => {
-    const fn = vi.fn();
-    const onError = vi.fn();
-    interface C {
-      notifications: { track(params: { event: string }): void };
-    }
-    const handler = createRpcHandler<C>(
-      { notifications: { track: fn } },
-      {
-        decoders: {
-          track: (input) => {
-            if (
-              typeof input !== "object" ||
-              input === null ||
-              Array.isArray(input) ||
-              !("event" in input) ||
-              typeof input.event !== "string"
-            ) {
-              return { ok: false, message: "Invalid event" };
-            }
-            return { ok: true, value: { event: input.event } };
-          },
-        },
-      },
-    );
-    const result = await processRpc({ jsonrpc: "2.0", method: "track", params: {} }, handler, {
-      onError,
-    });
-    expect(result).toBeNull();
-    expect(fn).not.toHaveBeenCalled();
-    expect(onError).toHaveBeenCalledOnce();
-    expect(onError.mock.calls[0][0]).toMatchObject({ code: "INVALID_PARAMS", method: "track" });
-  });
-
+describe("paramsMode", () => {
   it("paramsMode: 'named-only' rejects array params on requests and notifications", async () => {
     const onError = vi.fn();
     interface C {
@@ -737,60 +610,6 @@ describe("decoders and paramsMode", () => {
     expect(notifRes).toBeNull();
     expect(onError).toHaveBeenCalledOnce();
     expect(onError.mock.calls[0][0]).toMatchObject({ code: "INVALID_PARAMS", method: "ping" });
-  });
-
-  it("catches a throwing param decoder on requests and notifications without rejecting processRpc", async () => {
-    const onError = vi.fn();
-    const boom = new Error("decoder crashed");
-    interface C {
-      methods: { parse(params: { id: string }): string };
-      notifications: { notify(params: { id: string }): void };
-    }
-    const handler = createRpcHandler<C>(
-      {
-        methods: { parse: ({ id }) => id },
-        notifications: { notify: () => {} },
-      },
-      {
-        decoders: {
-          parse: () => {
-            throw boom;
-          },
-          notify: () => {
-            throw boom;
-          },
-        },
-      },
-    );
-
-    const reqRes = await processRpc(
-      { jsonrpc: "2.0", id: 1, method: "parse", params: { id: "a" } },
-      handler,
-      { onError },
-    );
-    expect(reqRes).toEqual({
-      jsonrpc: "2.0",
-      id: 1,
-      error: { code: -32000, message: "decoder crashed" },
-    });
-
-    const notifRes = await processRpc(
-      { jsonrpc: "2.0", method: "notify", params: { id: "a" } },
-      handler,
-      { onError },
-    );
-    expect(notifRes).toBeNull();
-    expect(onError).toHaveBeenCalledTimes(2);
-    expect(onError.mock.calls[0][0]).toMatchObject({
-      code: "HANDLER_ERROR",
-      method: "parse",
-      cause: boom,
-    });
-    expect(onError.mock.calls[1][0]).toMatchObject({
-      code: "HANDLER_ERROR",
-      method: "notify",
-      cause: boom,
-    });
   });
 });
 
@@ -1097,7 +916,7 @@ describe("RpcProtocolError", () => {
 // --- Compile-time type checks (verified by `tsc --noEmit`) ---
 
 describe("type-level guarantees", () => {
-  it("enforces pure-type contract method/notification separation, params, exhaustiveness, decoders, and interface compatibility", () => {
+  it("enforces pure-type contract method/notification separation, params, exhaustiveness, and interface compatibility", () => {
     // 1. Standard pure-type contract with optional notifications section
     interface MyContract {
       methods: {
@@ -1152,13 +971,7 @@ describe("type-level guarantees", () => {
       (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
     const assertExact = <T extends true>(_v?: T) => {};
 
-    const _checkTypes = (
-      caller: RpcCaller<MyContract>,
-      req: Request,
-      ws: WebSocket,
-      decodeHello: Decoder<{ name: string }>,
-      decodeLog: Decoder<{ message: string }>,
-    ) => {
+    const _checkTypes = (caller: RpcCaller<MyContract>, req: Request, ws: WebSocket) => {
       // Valid calls & notifications (verified with exact type equality, not mere assignability)
       const g = caller.call("hello", { name: "World" });
       const ga = caller.call("helloAsync", { name: "World" });
@@ -1203,44 +1016,26 @@ describe("type-level guarantees", () => {
       caller.call("add", 1, 2);
 
       // Server handler exhaustiveness & excess property checks:
-      createRpcHandler<MyContract>(
-        {
-          methods: {
-            hello: ({ name }) => `Hello, ${name}!`,
-            helloAsync: async ({ name }) => `Hello, ${name}!`,
-            ping: () => ({ ok: true }),
-            voidParam: () => "ok",
-            list: (params) => (params?.limit ? ["a"] : []),
-            add: ([a, b]) => a + b,
-          },
-          notifications: {
-            logEvent: ({ message }) => void message,
-            heartbeat: () => {},
-          },
+      createRpcHandler<MyContract>({
+        methods: {
+          hello: ({ name }) => `Hello, ${name}!`,
+          helloAsync: async ({ name }) => `Hello, ${name}!`,
+          ping: () => ({ ok: true }),
+          voidParam: () => "ok",
+          list: (params) => (params?.limit ? ["a"] : []),
+          add: ([a, b]) => a + b,
         },
-        {
-          decoders: {
-            hello: decodeHello,
-            logEvent: decodeLog,
-            // @ts-expect-error decoder return type must match method params
-            add: decodeHello,
-          },
+        notifications: {
+          logEvent: ({ message }) => void message,
+          heartbeat: () => {},
         },
-      );
+      });
 
-      createRpcHandler<MethodsOnly>(
-        {
-          methods: {
-            hello: ({ name }) => `Hello, ${name}!`,
-          },
+      createRpcHandler<MethodsOnly>({
+        methods: {
+          hello: ({ name }) => `Hello, ${name}!`,
         },
-        {
-          decoders: {
-            // @ts-expect-error unknown decoder key rejected
-            nonsense: decodeHello,
-          },
-        },
-      );
+      });
 
       // @ts-expect-error missing notifications section when contract declares notifications
       createRpcHandler<MyContract>({
@@ -1288,34 +1083,7 @@ describe("type-level guarantees", () => {
       });
 
       // Separate `interface` plugged into `methods:` works with HTTP, WebSocket, and createRpcHandler
-      const magpieHttp = newHttpBatchRpcSession<MagpieContract>({
-        url: "https://example.com/api",
-        resultDecoders: {
-          saveItem: (input) =>
-            typeof input === "object" &&
-            input !== null &&
-            "id" in input &&
-            typeof input.id === "string"
-              ? { ok: true, value: { id: input.id } }
-              : { ok: false, message: "invalid" },
-          // @ts-expect-error wrong result decoder return type
-          ping: () => ({ ok: true, value: 123 }),
-        },
-      });
-      newHttpBatchRpcSession<MagpieContract>({
-        url: "https://example.com/api",
-        resultDecoders: {
-          // @ts-expect-error notification cannot have a resultDecoder
-          itemUpdated: () => ({ ok: true, value: undefined }),
-        },
-      });
-      newHttpBatchRpcSession<MagpieContract>({
-        url: "https://example.com/api",
-        resultDecoders: {
-          // @ts-expect-error unknown method in resultDecoders
-          nonsense: () => ({ ok: true, value: 1 }),
-        },
-      });
+      const magpieHttp = newHttpBatchRpcSession<MagpieContract>("https://example.com/api");
       const _ms1: Promise<SaveResponse> = magpieHttp.call("saveItem", {
         url: "https://example.com",
       });
@@ -1326,11 +1094,7 @@ describe("type-level guarantees", () => {
       // @ts-expect-error invalid call on interface contract
       magpieHttp.call("nonsense");
 
-      const magpieWs = newWebSocketRpcSession<MagpieContract>(ws, undefined, {
-        resultDecoders: {
-          ping: () => ({ ok: true, value: { ok: true } }),
-        },
-      });
+      const magpieWs = newWebSocketRpcSession<MagpieContract>(ws);
       const _ws1: Promise<SaveResponse> = magpieWs.call("saveItem", { url: "https://example.com" });
       magpieWs.notify("itemUpdated", { id: "1" });
 

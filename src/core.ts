@@ -23,21 +23,6 @@ export type JsonRpcErrorResponse = {
 
 export type JsonRpcResponse = JsonRpcSuccessResponse | JsonRpcErrorResponse;
 
-// Optional zero-dependency decoders
-
-export type ParseResult<T> =
-  | { readonly ok: true; readonly value: T }
-  | {
-      readonly ok: false;
-      readonly message: string;
-      readonly code?: number;
-      readonly data?: unknown;
-    };
-
-export type Decoder<T> = (input: unknown) => ParseResult<T>;
-
-export type DecoderMap = Readonly<Record<string, Decoder<any> | undefined>>;
-
 // Pure-type RPC contracts
 
 // JSON-RPC 2.0 §4.2: params must be a structured value (object/array) or omitted.
@@ -177,24 +162,6 @@ export type RpcHandlers<C> = ([MethodName<C>] extends [never]
         };
       });
 
-export type ParamDecoders<C> = {
-  readonly [K in MethodName<C> | NotificationName<C>]?: Decoder<
-    K extends MethodName<C>
-      ? MethodParams<C, K>
-      : K extends NotificationName<C>
-        ? NotificationParams<C, K>
-        : never
-  >;
-};
-
-export type ResultDecoders<C> = {
-  readonly [K in MethodName<C>]?: Decoder<MethodResult<C, K>>;
-};
-
-export type CreateRpcHandlerOptions<C> = {
-  readonly decoders?: ParamDecoders<C>;
-};
-
 // Server handler registration
 
 const RPC_HANDLER_BRAND = Symbol("RpcHandler");
@@ -202,7 +169,6 @@ const RPC_HANDLER_BRAND = Symbol("RpcHandler");
 type RegisteredHandler = {
   readonly kind: "method" | "notification";
   readonly fn: (...args: unknown[]) => unknown;
-  readonly decodeParams?: Decoder<unknown>;
 };
 
 export type RpcHandler = {
@@ -234,69 +200,14 @@ function assertPlainObject(
   }
 }
 
-export function lookupDecoder(
-  decoders: DecoderMap | undefined,
-  name: string,
-): Decoder<unknown> | undefined {
-  return decoders && Object.hasOwn(decoders, name) ? decoders[name] : undefined;
-}
-
-export function validateResultDecoders(decoders: DecoderMap | undefined): DecoderMap | undefined {
-  if (!decoders) return undefined;
-  assertPlainObject(decoders, "resultDecoders");
-  for (const name of Object.keys(decoders)) {
-    const decoder = decoders[name];
-    if (decoder !== undefined && typeof decoder !== "function") {
-      throw new Error(`RPC result decoder for "${name}" must be a function`);
-    }
-  }
-  return decoders;
-}
-
-export function decodeCallResult(
-  method: string,
-  result: unknown,
-  decodeResult?: Decoder<unknown>,
-):
-  | { readonly ok: true; readonly value: unknown }
-  | { readonly ok: false; readonly error: RpcProtocolError } {
-  if (!decodeResult) return { ok: true, value: result };
-  try {
-    const decoded = decodeResult(result);
-    if (!decoded.ok) {
-      return {
-        ok: false,
-        error: new RpcProtocolError("INVALID_RESPONSE", decoded.message, { method }),
-      };
-    }
-    return { ok: true, value: decoded.value };
-  } catch (err) {
-    return {
-      ok: false,
-      error: new RpcProtocolError(
-        "INVALID_RESPONSE",
-        err instanceof Error ? err.message : "Result decoder threw",
-        { cause: err, method },
-      ),
-    };
-  }
-}
-
 /**
  * Create a server-side RPC handler from a pure-type contract and plain `methods` /
  * `notifications` handler maps. Every own enumerable key on `methods` and
  * `notifications` is exposed as an RPC endpoint; pass plain object literals (not
  * class instances) so TypeScript checks missing and extra keys at compile time.
  */
-export function createRpcHandler<C extends RpcContract<C>>(
-  handlers: RpcHandlers<C>,
-  options?: CreateRpcHandlerOptions<C>,
-): RpcHandler {
+export function createRpcHandler<C extends RpcContract<C>>(handlers: RpcHandlers<C>): RpcHandler {
   const entries = new Map<string, RegisteredHandler>();
-  const decoders = options?.decoders as DecoderMap | undefined;
-  if (decoders !== undefined) {
-    assertPlainObject(decoders, "decoders");
-  }
 
   const register = (group: unknown, kind: "method" | "notification"): void => {
     if (group === undefined) return;
@@ -310,14 +221,9 @@ export function createRpcHandler<C extends RpcContract<C>>(
       if (typeof fn !== "function") {
         throw new Error(`Missing RPC handler function for "${name}"`);
       }
-      const decodeParams = lookupDecoder(decoders, name);
-      if (decodeParams !== undefined && typeof decodeParams !== "function") {
-        throw new Error(`RPC decoder for "${name}" must be a function`);
-      }
       entries.set(name, {
         kind,
         fn: fn as (...args: unknown[]) => unknown,
-        decodeParams,
       });
     }
   };
@@ -329,14 +235,6 @@ export function createRpcHandler<C extends RpcContract<C>>(
   register(raw.methods, "method");
   register(raw.notifications, "notification");
 
-  if (decoders) {
-    for (const name of Object.keys(decoders)) {
-      if (decoders[name] !== undefined && !entries.has(name)) {
-        throw new Error(`RPC decoder provided for unregistered name "${name}"`);
-      }
-    }
-  }
-
   return Object.freeze({ [RPC_HANDLER_BRAND]: true as const, entries });
 }
 
@@ -345,12 +243,12 @@ export type RpcProtocolErrorCode =
   | "PARSE_ERROR" // malformed JSON on transport
   | "INVALID_MESSAGE" // non-object message received
   | "UNROUTABLE_MESSAGE" // message is neither request nor response
-  | "INVALID_RESPONSE" // response fails structural or decoder validation
-  | "INVALID_PARAMS" // notification params failed validation
+  | "INVALID_RESPONSE" // response fails structural validation
+  | "INVALID_PARAMS" // notification params rejected by paramsMode
   | "METHOD_MISMATCH" // received notification for a request/response method
   | "NULL_RESPONSE_ID" // response has null/undefined ID
   | "UNKNOWN_RESPONSE_ID" // no pending call for response ID
-  | "HANDLER_ERROR" // service method, decoder, or middleware threw
+  | "HANDLER_ERROR" // service method or middleware threw
   | "SEND_FAILED"; // transport.send threw
 
 export class RpcProtocolError extends Error {
@@ -580,22 +478,7 @@ export async function processSingleRequest(
     }
 
     try {
-      let handlerArg: unknown = params;
-      if (entry.decodeParams) {
-        const decoded = entry.decodeParams(params);
-        if (!decoded.ok) {
-          if (isNotification) {
-            options?.onError?.(
-              new RpcProtocolError("INVALID_PARAMS", decoded.message, { method: methodName }),
-            );
-            return null;
-          }
-          return errorResponse(id, decoded.code ?? -32602, decoded.message, decoded.data);
-        }
-        handlerArg = decoded.value;
-      }
-
-      const result = handlerArg === undefined ? await entry.fn() : await entry.fn(handlerArg);
+      const result = params === undefined ? await entry.fn() : await entry.fn(params);
       return isNotification ? null : successResponse(id, result);
     } catch (err) {
       return serializeHandlerFailure(err, methodName, id, isNotification, options);

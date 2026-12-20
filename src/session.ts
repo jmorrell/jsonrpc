@@ -1,23 +1,17 @@
 import {
   createRequest,
-  decodeCallResult,
   isJsonRpcResponse,
-  lookupDecoder,
   processRpc,
   RpcError,
   RpcProtocolError,
-  validateResultDecoders,
 } from "./core.js";
 import type {
   CallArgs,
-  Decoder,
-  DecoderMap,
   JsonRpcParams,
   MethodName,
   MethodResult,
   NotificationName,
   NotifyArgs,
-  ResultDecoders,
   RpcCaller,
   RpcContract,
   RpcHandler,
@@ -35,28 +29,24 @@ export type RpcTransport = {
   close(): void;
 };
 
-export type RpcSessionOptions<TRemote extends RpcContract<TRemote> = Record<never, never>> =
-  RpcHandlerOptions & {
-    // In bidirectional RPC, both sides send requests with an `id` field that the
-    // peer echoes back in its response. JSON-RPC IDs are shared on the wire — if
-    // both sides independently pick the same ID, responses become ambiguous and
-    // there is no way to recover. The `role` option solves this by assigning each
-    // side a non-overlapping ID range: initiators count up (1, 2, 3…) and
-    // acceptors count down (-1, -2, -3…), guaranteeing zero collisions by
-    // construction. Higher-level helpers (e.g. newWebSocketRpcSession) set this
-    // automatically; only callers using RpcSession with a raw transport need to
-    // provide it.
-    role?: "initiator" | "acceptor"; // default: 'initiator'
-    resultDecoders?: ResultDecoders<TRemote>;
-  };
+export type RpcSessionOptions = RpcHandlerOptions & {
+  // In bidirectional RPC, both sides send requests with an `id` field that the
+  // peer echoes back in its response. JSON-RPC IDs are shared on the wire — if
+  // both sides independently pick the same ID, responses become ambiguous and
+  // there is no way to recover. The `role` option solves this by assigning each
+  // side a non-overlapping ID range: initiators count up (1, 2, 3…) and
+  // acceptors count down (-1, -2, -3…), guaranteeing zero collisions by
+  // construction. Higher-level helpers (e.g. newWebSocketRpcSession) set this
+  // automatically; only callers using RpcSession with a raw transport need to
+  // provide it.
+  role?: "initiator" | "acceptor"; // default: 'initiator'
+};
 
 export type RpcHandlerInput<TRemote extends RpcContract<TRemote> = Record<never, never>> =
   | RpcHandler
   | ((session: RpcSession<TRemote>) => RpcHandler);
 
 type PendingCall = {
-  method: string;
-  decodeResult?: Decoder<unknown>;
   resolve: (value: any) => void;
   reject: (reason: unknown) => void;
 };
@@ -69,19 +59,17 @@ class RpcSessionImpl {
   private closed = false;
   private readonly onError?: (err: RpcProtocolError) => void;
   private readonly handlerOptions: RpcHandlerOptions | undefined;
-  private readonly resultDecoders?: DecoderMap;
   private readonly closeHandlers: Array<() => void> = [];
 
   constructor(
     private readonly transport: RpcTransport,
-    options?: RpcHandlerOptions & { role?: "initiator" | "acceptor"; resultDecoders?: DecoderMap },
+    options?: RpcSessionOptions,
   ) {
     const role = options?.role ?? "initiator";
     this.onError = options?.onError;
     this.nextId = role === "initiator" ? 1 : -1;
     this.idStep = role === "initiator" ? 1 : -1;
     this.handlerOptions = options;
-    this.resultDecoders = validateResultDecoders(options?.resultDecoders);
   }
 
   start(handler: RpcHandler | undefined): void {
@@ -145,15 +133,9 @@ class RpcSessionImpl {
     const id = this.nextId;
     this.nextId += this.idStep;
     const req = createRequest(method, params, () => id);
-    const decodeResult = lookupDecoder(this.resultDecoders, method);
 
     return new Promise((resolve, reject) => {
-      this.pendingCalls.set(id, {
-        method,
-        decodeResult,
-        resolve,
-        reject,
-      });
+      this.pendingCalls.set(id, { resolve, reject });
       try {
         this.transport.send(JSON.stringify(req));
       } catch (err) {
@@ -248,14 +230,7 @@ class RpcSessionImpl {
       return;
     }
 
-    const decoded = decodeCallResult(pending.method, parsed.result, pending.decodeResult);
-    if (!decoded.ok) {
-      pending.reject(decoded.error);
-      this.onError?.(decoded.error);
-      return;
-    }
-
-    pending.resolve(decoded.value);
+    pending.resolve(parsed.result);
   }
 
   onClose(handler: () => void): void {
@@ -291,7 +266,7 @@ export class RpcSession<TRemote extends RpcContract<TRemote> = Record<never, nev
   constructor(
     transport: RpcTransport,
     handler?: RpcHandlerInput<TRemote>,
-    options?: RpcSessionOptions<TRemote>,
+    options?: RpcSessionOptions,
   ) {
     this.#impl = new RpcSessionImpl(transport, options);
     const resolvedHandler = typeof handler === "function" ? handler(this) : handler;

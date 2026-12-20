@@ -52,15 +52,15 @@ Cap'n Web is strictly more powerful, and I look forward to seeing it grow and ma
 
 ## Basic usage
 
-### Define a contract
+### Define a TypeScript interface
 
-Define a TypeScript interface with `methods`, `notifications`, or both. Contracts have no runtime code.
+This serves as the service contract. Import it on both client and server for end-to-end type safety.
 
 ```ts
-export interface MyContract {
+export interface HelloService {
   methods: {
-    hello(params: { name: string }): string;
-    ping(): { ok: true };
+    hello(params: { name: string }): Promise<string>;
+    ping(): Promise<{ ok: true }>;
   };
   notifications?: {
     logEvent(params: { message: string }): void;
@@ -68,35 +68,33 @@ export interface MyContract {
 }
 ```
 
-Method return types may be sync values or `Promise<T>`, and client calls unwrap them with `Awaited`. Per JSON-RPC 2.0 §4.2, each method or notification takes either no parameters or one structured parameter, such as a plain object for named params (`{ name: string }`) or a tuple or array for positional params (`[number, number]`). Positional arrays pass directly to the handler as a single argument (`add: ([a, b]) => a + b`), not spread. Existing TypeScript interfaces that follow this shape can be plugged directly into `methods` or `notifications`.
+Params may be an object or an array (or omitted).
 
 ### Client (HTTP)
 
 ```ts
 import { newHttpBatchRpcSession } from "@jmorrell/jsonrpc";
-import type { MyContract } from "./contract";
+import type { HelloService } from "./contract";
 
-const client = newHttpBatchRpcSession<MyContract>("https://example.com/api");
+const client = newHttpBatchRpcSession<HelloService>("https://example.com/api");
 
 const greeting = await client.call("hello", { name: "World" });
 const pong = await client.call("ping");
 client.notify("logEvent", { message: "greeted" });
 ```
 
-TypeScript checks method names, parameter types, return types, and the split between `call` and `notify`. Calling a notification, notifying a method, or passing an unknown name fails at compile time.
+TypeScript validates method names, parameter types, and return types. You get full autocompletion and errors.
 
 ### Server (Cloudflare Workers)
 
-Register handlers with `createRpcHandler<Contract>`:
-
 ```ts
 import { createRpcHandler, newWorkersRpcResponse } from "@jmorrell/jsonrpc";
-import type { MyContract } from "./contract";
+import type { HelloService } from "./contract";
 
-const handler = createRpcHandler<MyContract>({
+const handler = createRpcHandler<HelloService>({
   methods: {
-    hello: ({ name }) => `Hello, ${name}!`,
-    ping: () => ({ ok: true }),
+    hello: async ({ name }) => `Hello, ${name}!`,
+    ping: async () => ({ ok: true }),
   },
   notifications: {
     logEvent: ({ message }) => console.log(message),
@@ -116,15 +114,9 @@ export default {
 };
 ```
 
-Pass inline plain object literals to `createRpcHandler` so TypeScript checks that every contract entry has a handler and rejects extra keys at compile time. Because contracts are pure types with no runtime schema, `createRpcHandler` registers every own function on the `methods` and `notifications` objects at runtime and rejects class instances. At runtime the server enforces the split between methods and notifications and returns `-32601` for unknown names.
-
 ## JSON-RPC spec support
 
-This library implements the [JSON-RPC 2.0 Specification](https://www.jsonrpc.org/specification):
-
-- **Named and positional parameters.** Object params (`{ name: "World" }`) and array params (`[1, 2]`) pass directly as the handler's single parameter, and omitted params invoke the handler with no arguments. Set `paramsMode: "named-only"` to reject array params with `-32602`.
-- **Notifications.** Requests without an `id` execute matching notification handlers and produce no response. `processRpc` returns `null`, HTTP returns `204 No Content`, and WebSocket sends nothing. Sending a notification for a request/response method drops it and reports `METHOD_MISMATCH` to `onError`. Sending a request with an `id` for a notification returns `-32601`.
-- **Batches.** Mixed batches of requests and notifications execute concurrently. They return responses only for non-notification items, or `null` and HTTP `204` if every item is a notification.
+This library implements the [JSON-RPC 2.0 Specification](https://www.jsonrpc.org/specification).
 
 ## HTTP client API
 
@@ -139,88 +131,24 @@ const [a, b] = await Promise.all([
 ]);
 ```
 
-### Custom headers and transports
-
-Pass an options object with a sync or async `getHeaders` function, or pass a custom `transport`:
+### Custom headers
 
 ```ts
-const client = newHttpBatchRpcSession<MyContract>({
+const client = newHttpBatchRpcSession<HelloService>({
   url: "https://example.com/api",
   getHeaders: () => ({ Authorization: `Bearer ${token}` }),
 });
 ```
 
-## Decoders
-
-### Server parameter decoders
-
-Pass optional `decoders` to `createRpcHandler` to validate untrusted inputs at runtime. A decoder receives `unknown` and returns `{ ok: true, value }` or `{ ok: false, message, code?, data? }`:
-
-```ts
-import { createRpcHandler } from "@jmorrell/jsonrpc";
-import type { Decoder } from "@jmorrell/jsonrpc";
-import type { MyContract } from "./contract";
-
-const decodeHelloParams: Decoder<{ name: string }> = (input) => {
-  if (
-    typeof input === "object" &&
-    input !== null &&
-    !Array.isArray(input) &&
-    "name" in input &&
-    typeof input.name === "string"
-  ) {
-    return { ok: true, value: { name: input.name } };
-  }
-  return { ok: false, message: "'name' must be a string" };
-};
-
-const handler = createRpcHandler<MyContract>(
-  {
-    methods: {
-      hello: ({ name }) => `Hello, ${name}!`,
-      ping: () => ({ ok: true }),
-    },
-    notifications: {
-      logEvent: ({ message }) => console.log(message),
-    },
-  },
-  {
-    decoders: {
-      hello: decodeHelloParams,
-    },
-  },
-);
-```
-
-- When a decoder returns `{ ok: false }` on a request, the server returns `-32602` (or the decoder's `code` and `data`) without calling the handler or `onError`.
-- When a decoder returns `{ ok: false }` on a notification, the server drops it and reports `INVALID_PARAMS` to `onError`.
-- If a decoder throws, the server reports `HANDLER_ERROR` to `onError` and returns a JSON-RPC error response (or `null` for a notification).
-
-### Client result decoders
-
-HTTP clients, WebSocket sessions, and `RpcSession` accept optional `resultDecoders` keyed by method name:
-
-```ts
-const client = newHttpBatchRpcSession<MyContract>({
-  url: "https://example.com/api",
-  resultDecoders: {
-    hello: (input) =>
-      typeof input === "string"
-        ? { ok: true, value: input }
-        : { ok: false, message: "Expected string result" },
-  },
-});
-```
-
-When a result decoder returns `{ ok: false }` or throws, that call rejects with an `INVALID_RESPONSE` `RpcProtocolError` without affecting other calls in the batch. `RpcSession` also reports the error to `onError`.
+`getHeaders` can be async. You can also pass a custom `transport` function instead of `url`.
 
 ## WebSocket RPC
 
-HTTP clients and WebSocket sessions share the `RpcCaller` interface (`call` and `notify`). Each WebSocket call sends an individual JSON-RPC message over the connection.
+HTTP clients and WebSocket sessions share `RpcCaller` with `call` and `notify`. Each WebSocket call sends one JSON-RPC message over the connection.
 
 ### Client
 
-Pass a URL string or an existing `WebSocket`, and an optional local handler for server-to-client calls:
+Pass a URL string or an existing `WebSocket`. Pass an optional local handler for server-to-client calls:
 
 ```ts
 import { createRpcHandler, newWebSocketRpcSession } from "@jmorrell/jsonrpc";
@@ -246,7 +174,7 @@ import type { ClientContract, ServerContract } from "./contract";
 
 const serverHandler = createRpcHandler<ServerContract>({
   methods: {
-    hello: ({ name }) => `Hello, ${name}!`,
+    hello: async ({ name }) => `Hello, ${name}!`,
   },
 });
 
@@ -262,7 +190,7 @@ export default {
 };
 ```
 
-Pass a factory function when a local handler needs to call back into the peer:
+Pass a factory function when a local handler calls back into the peer:
 
 ```ts
 export default {
@@ -291,9 +219,9 @@ session.close();
 
 ## Server API
 
-- `createRpcHandler<Contract>(handlers, options?)`. Builds an `RpcHandler` from `methods` and `notifications` maps, with optional `decoders`.
+- `createRpcHandler<Contract>(handlers)`. Builds an `RpcHandler` from `methods` and `notifications` maps.
 - `newWorkersRpcResponse(request, handler, options?)`. Routes `POST` to HTTP batch with `Access-Control-Allow-Origin: *`, `Upgrade: websocket` to WebSocket RPC, and everything else to `400`.
-- `newHttpBatchRpcResponse(request, handler, options?)`. Returns `405` with `Allow: POST` for non-POST, `-32700` for invalid JSON, `204` for notification-only bodies, and `200` JSON otherwise.
+- `newHttpBatchRpcResponse(request, handler, options?)`. Returns `405` with `Allow: POST` for non-POST requests, `-32700` for invalid JSON, `204` for notification-only bodies, and `200` JSON otherwise.
 - `newWorkersWebSocketRpcResponse(request, handler?, options?)`. Handles a Cloudflare Workers WebSocket upgrade and returns a `Response`.
 - `newWorkersWebSocketRpcSession(request, handler?, options?)`. Returns `{ ok: true, response, session } | { ok: false, response }`.
 - `processRpc(body, handler, options?)` and `processSingleRequest(body, handler, options?)`. Take a parsed JSON body and return response objects, or `null` for notifications.
@@ -311,7 +239,7 @@ Server handlers and `RpcSession` accept `RpcHandlerOptions`:
 
 ### `RpcError`
 
-Remote JSON-RPC errors reject with `RpcError`. Each error has `message`, `code`, and optional `data`:
+When a remote method returns a JSON-RPC error, the client throws an `RpcError` with `message`, `code`, and optional `data`:
 
 ```ts
 import { RpcError } from "@jmorrell/jsonrpc";
@@ -326,13 +254,19 @@ try {
 }
 ```
 
-Standard JSON-RPC error codes are `-32700` (Parse error), `-32600` (Invalid Request), `-32601` (Method not found), `-32602` (Invalid params), and `-32603` (Internal error).
+Internal errors follow the [spec-defined error codes](https://www.jsonrpc.org/specification#error_object):
 
-For non-2xx HTTP responses, the fetch client rejects with `RpcError` using the HTTP status as `code`. If the response is `application/json` with a nonempty string `error` field, that string becomes `message`. Otherwise `message` is `Request failed (HTTP <status>).`. Every call in a rejected HTTP batch receives the same error. These HTTP failures do not establish whether the server executed the request.
+| Code   | Meaning          |
+| ------ | ---------------- |
+| -32700 | Parse error      |
+| -32600 | Invalid request  |
+| -32601 | Method not found |
+| -32602 | Invalid params   |
+| -32603 | Internal error   |
 
 ### Selecting public handler errors
 
-By default, thrown values serialize using their `message`, numeric `code` or `-32000`, and optional `data`. Provide a synchronous `serializeError(error, method)` callback to control what reaches callers:
+By default, thrown values serialize using their `message`, numeric `code` or `-32000`, and optional `data`. Provide a synchronous `serializeError(error, method)` callback to control which details reach callers:
 
 ```ts
 import { newWorkersRpcResponse, RpcError } from "@jmorrell/jsonrpc";
@@ -350,23 +284,27 @@ return newWorkersRpcResponse(request, handler, {
 });
 ```
 
-`onError` still receives `HANDLER_ERROR` with the original thrown value as its `cause` before serialization. Callbacks must not throw. Returning an error does not undo the handler's effects or make retrying safe. The application is responsible for selecting safe messages and data, including those on `RpcError`.
+`onError` still receives `HANDLER_ERROR` with the original thrown value as its `cause` before serialization. Callbacks must not throw. Returning an error does not undo the handler's effects or make retrying safe. The application selects safe messages and data, including those on `RpcError`.
+
+### HTTP response failures
+
+For non-2xx HTTP responses, the fetch client throws `RpcError` with the HTTP status as its `code`. An `application/json` response with a nonempty string `error` field supplies the message. Otherwise the message is `Request failed (HTTP <status>).`. Every call in a rejected HTTP batch receives the same error. These HTTP failures do not establish whether the server executed the request.
 
 ### `RpcProtocolError`
 
-Protocol diagnostics are reported to `onError` as `RpcProtocolError` instances with `code` and optional `method`:
+Protocol diagnostics are reported via `onError` as `RpcProtocolError` instances with `code` and optional `method`:
 
 | Code                  | Meaning                                         |
 | --------------------- | ----------------------------------------------- |
 | `PARSE_ERROR`         | Malformed JSON on transport                     |
 | `INVALID_MESSAGE`     | Non-object message received                     |
 | `UNROUTABLE_MESSAGE`  | Message is neither request nor response         |
-| `INVALID_RESPONSE`    | Response fails structural or decoder validation |
-| `INVALID_PARAMS`      | Notification params failed validation           |
+| `INVALID_RESPONSE`    | Response fails structural validation            |
+| `INVALID_PARAMS`      | Notification params rejected by `paramsMode`    |
 | `METHOD_MISMATCH`     | Notification sent for a request/response method |
 | `NULL_RESPONSE_ID`    | Response has null or undefined ID               |
 | `UNKNOWN_RESPONSE_ID` | No pending call for response ID                 |
-| `HANDLER_ERROR`       | Handler, decoder, or middleware threw           |
+| `HANDLER_ERROR`       | Service method or middleware threw              |
 | `SEND_FAILED`         | Transport send threw                            |
 
 ## License

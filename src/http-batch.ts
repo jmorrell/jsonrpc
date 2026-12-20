@@ -1,7 +1,5 @@
 import type {
   CallArgs,
-  Decoder,
-  DecoderMap,
   JsonRpcParams,
   JsonRpcRequest,
   JsonRpcResponse,
@@ -9,22 +7,12 @@ import type {
   MethodResult,
   NotificationName,
   NotifyArgs,
-  ResultDecoders,
   RpcCaller,
   RpcContract,
   RpcHandler,
   RpcHandlerOptions,
 } from "./core.js";
-import {
-  createRequest,
-  decodeCallResult,
-  errorResponse,
-  isJsonRpcResponse,
-  lookupDecoder,
-  processRpc,
-  RpcError,
-  validateResultDecoders,
-} from "./core.js";
+import { createRequest, errorResponse, isJsonRpcResponse, processRpc, RpcError } from "./core.js";
 
 // --- Server: HTTP batch handler ---
 
@@ -76,17 +64,13 @@ export type RpcFetchOptions = {
   getHeaders?(): Record<string, string> | Promise<Record<string, string>> | undefined;
 };
 
-export type RpcClientOptions<TRemote extends RpcContract<TRemote> = Record<never, never>> =
+export type RpcClientOptions =
   | string
-  | (RpcFetchOptions & {
-      transport?: never;
-      resultDecoders?: ResultDecoders<TRemote>;
-    })
+  | (RpcFetchOptions & { transport?: never })
   | {
       transport: RpcRequestFn;
       url?: never;
       getHeaders?: never;
-      resultDecoders?: ResultDecoders<TRemote>;
     };
 
 export type HttpBatchRpcSession<TRemote extends RpcContract<TRemote> = Record<never, never>> =
@@ -131,39 +115,24 @@ function fetchTransport(options: RpcFetchOptions): RpcRequestFn {
 
 type PendingCall = {
   id: number | string;
-  method: string;
-  decodeResult?: Decoder<unknown>;
   resolve: (value: any) => void;
   reject: (reason: unknown) => void;
 };
-
-function settleCallResult(call: PendingCall, result: unknown): void {
-  const decoded = decodeCallResult(call.method, result, call.decodeResult);
-  if (!decoded.ok) {
-    call.reject(decoded.error);
-    return;
-  }
-  call.resolve(decoded.value);
-}
 
 /**
  * Create a typed JSON-RPC 2.0 client with auto-batching over HTTP.
  */
 export function newHttpBatchRpcSession<TRemote extends RpcContract<TRemote> = Record<never, never>>(
-  options: RpcClientOptions<TRemote>,
+  options: RpcClientOptions,
 ): HttpBatchRpcSession<TRemote> {
   let transport: RpcRequestFn;
-  let resultDecoders: DecoderMap | undefined;
 
   if (typeof options === "string") {
     transport = fetchTransport({ url: options });
+  } else if ("transport" in options && options.transport !== undefined) {
+    transport = options.transport;
   } else {
-    resultDecoders = validateResultDecoders(options.resultDecoders as DecoderMap | undefined);
-    if ("transport" in options && options.transport !== undefined) {
-      transport = options.transport;
-    } else {
-      transport = fetchTransport(options);
-    }
+    transport = fetchTransport(options);
   }
 
   let nextId = 1;
@@ -210,7 +179,7 @@ export function newHttpBatchRpcSession<TRemote extends RpcContract<TRemote> = Re
           const { code, message, data } = parsed.error;
           call.reject(new RpcError(message, code, data));
         } else {
-          settleCallResult(call, parsed.result);
+          call.resolve(parsed.result);
         }
       } else {
         if (isJsonRpcResponse(parsed) && "error" in parsed) {
@@ -247,7 +216,7 @@ export function newHttpBatchRpcSession<TRemote extends RpcContract<TRemote> = Re
             const { code, message, data } = res.error;
             call.reject(new RpcError(message, code, data));
           } else {
-            settleCallResult(call, res.result);
+            call.resolve(res.result);
           }
         }
       }
@@ -266,15 +235,8 @@ export function newHttpBatchRpcSession<TRemote extends RpcContract<TRemote> = Re
       const id = nextId++;
       const req = createRequest(method, args[0] as JsonRpcParams | undefined, () => id);
       pendingRequests.push(req);
-      const decodeResult = lookupDecoder(resultDecoders, method);
       return new Promise<MethodResult<TRemote, K>>((resolve, reject) => {
-        pendingCalls.push({
-          id,
-          method,
-          decodeResult,
-          resolve,
-          reject,
-        });
+        pendingCalls.push({ id, resolve, reject });
         scheduleFlush();
       });
     },
@@ -289,4 +251,4 @@ export function newHttpBatchRpcSession<TRemote extends RpcContract<TRemote> = Re
   };
 }
 
-export { RpcError, RpcProtocolError } from "./core.js";
+export { RpcError } from "./core.js";

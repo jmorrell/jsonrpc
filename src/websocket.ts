@@ -6,10 +6,7 @@ export type WorkersWebSocketRpcResult<TRemote extends RpcContract<TRemote> = Rec
   | { readonly ok: true; readonly response: Response; readonly session: RpcSession<TRemote> }
   | { readonly ok: false; readonly response: Response };
 
-export type RpcWebSocketOptions<TRemote extends RpcContract<TRemote> = Record<never, never>> = Omit<
-  RpcSessionOptions<TRemote>,
-  "role"
->;
+export type RpcWebSocketOptions = Omit<RpcSessionOptions, "role">;
 
 /**
  * Adapt a WebSocket to the RpcTransport interface.
@@ -91,7 +88,7 @@ export function newWorkersWebSocketRpcSession<
 >(
   request: Request,
   handler?: RpcHandlerInput<TRemote>,
-  options?: RpcWebSocketOptions<TRemote>,
+  options?: RpcWebSocketOptions,
 ): WorkersWebSocketRpcResult<TRemote> {
   if (request.headers.get("Upgrade") !== "websocket") {
     return {
@@ -136,7 +133,7 @@ export function newWorkersWebSocketRpcSession<
 export function newWebSocketRpcSession<TRemote extends RpcContract<TRemote> = Record<never, never>>(
   ws: WebSocket | string,
   handler?: RpcHandlerInput<TRemote>,
-  options?: RpcWebSocketOptions<TRemote>,
+  options?: RpcWebSocketOptions,
 ): RpcSession<TRemote> {
   const socket = typeof ws === "string" ? new WebSocket(ws) : ws;
   const transport = createWebSocketTransport(socket);

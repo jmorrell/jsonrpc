@@ -848,90 +848,11 @@ describe("session error resilience", () => {
     sessionB.close();
   });
 
-  it("rejects and reports INVALID_RESPONSE when resultDecoders fails", async () => {
-    const [transportA, transportB] = createLinkedTransports();
-    const errors: RpcProtocolError[] = [];
-    interface CheckedContract {
-      methods: { checked(): number };
-    }
-
-    const sessionA = new RpcSession<CheckedContract>(transportA, undefined, {
-      role: "initiator",
-      onError: (err) => errors.push(err),
-      resultDecoders: {
-        checked: (input) =>
-          typeof input === "number"
-            ? { ok: true, value: input }
-            : { ok: false, message: "Expected number" },
-      },
-    });
-    const sessionB = new RpcSession(
-      transportB,
-      createRpcHandler<CheckedContract>({
-        methods: { checked: () => "wrong" as unknown as number },
-      }),
-      { role: "acceptor" },
-    );
-
-    await expect(sessionA.call("checked")).rejects.toMatchObject({
-      code: "INVALID_RESPONSE",
-      method: "checked",
-      message: "Expected number",
-    });
-    expect(errors).toHaveLength(1);
-    expect(errors[0].code).toBe("INVALID_RESPONSE");
-    expect(errors[0].method).toBe("checked");
-
-    sessionA.close();
-    sessionB.close();
-  });
-
-  it("rejects and reports INVALID_RESPONSE when a resultDecoder throws without hanging the session", async () => {
-    const [transportA, transportB] = createLinkedTransports();
-    const errors: RpcProtocolError[] = [];
-    const boom = new Error("result decoder boom");
-    interface PairContract {
-      methods: { bad(): number; ok(): string };
-    }
-
-    const sessionA = new RpcSession<PairContract>(transportA, undefined, {
-      role: "initiator",
-      onError: (err) => errors.push(err),
-      resultDecoders: {
-        bad: () => {
-          throw boom;
-        },
-      },
-    });
-    const sessionB = new RpcSession(
-      transportB,
-      createRpcHandler<PairContract>({
-        methods: { bad: () => 1, ok: () => "still works" },
-      }),
-      { role: "acceptor" },
-    );
-
-    await expect(sessionA.call("bad")).rejects.toMatchObject({
-      code: "INVALID_RESPONSE",
-      method: "bad",
-      message: "result decoder boom",
-      cause: boom,
-    });
-    expect(errors).toHaveLength(1);
-    expect(errors[0].code).toBe("INVALID_RESPONSE");
-    expect(errors[0].cause).toBe(boom);
-    expect(await sessionA.call("ok")).toBe("still works");
-
-    sessionA.close();
-    sessionB.close();
-  });
-
-  it("returns an RPC error instead of hanging when incoming middleware or param decoder throws", async () => {
+  it("returns an RPC error instead of hanging when incoming middleware throws", async () => {
     const [transportA, transportB] = createLinkedTransports();
     const serverErrors: RpcProtocolError[] = [];
     interface GuardedContract {
       methods: {
-        echo(params: { value: string }): string;
         guarded(): string;
       };
     }
@@ -939,21 +860,11 @@ describe("session error resilience", () => {
     const sessionA = new RpcSession<GuardedContract>(transportA, undefined, { role: "initiator" });
     const sessionB = new RpcSession(
       transportB,
-      createRpcHandler<GuardedContract>(
-        {
-          methods: {
-            echo: ({ value }) => value,
-            guarded: () => "secret",
-          },
+      createRpcHandler<GuardedContract>({
+        methods: {
+          guarded: () => "secret",
         },
-        {
-          decoders: {
-            echo: () => {
-              throw new RpcError("Forbidden by decoder", -32002);
-            },
-          },
-        },
-      ),
+      }),
       {
         role: "acceptor",
         onError: (err) => serverErrors.push(err),
@@ -966,17 +877,12 @@ describe("session error resilience", () => {
       },
     );
 
-    await expect(sessionA.call("echo", { value: "hi" })).rejects.toMatchObject({
-      code: -32002,
-      message: "Forbidden by decoder",
-    });
     await expect(sessionA.call("guarded")).rejects.toMatchObject({
       code: -32001,
       message: "Unauthorized",
     });
-    expect(serverErrors).toHaveLength(2);
+    expect(serverErrors).toHaveLength(1);
     expect(serverErrors[0].code).toBe("HANDLER_ERROR");
-    expect(serverErrors[1].code).toBe("HANDLER_ERROR");
 
     sessionA.close();
     sessionB.close();

@@ -25,8 +25,8 @@
 
 ## Project Structure
 
-- `src/core.ts` - Pure-type contract types (`RpcContract`, `RpcCaller`, `RpcHandlers`, `Decoder`, `ParseResult`), server handler registration (`createRpcHandler`), wire format types, error classes (`RpcError`, `RpcProtocolError`), and transport-agnostic JSON-RPC 2.0 processor (`processRpc`, `processSingleRequest`)
-- `src/http-batch.ts` - HTTP batch transport: `newHttpBatchRpcResponse` (server) + `newHttpBatchRpcSession` (client with auto-batching, exposing `call`, `notify`, optional `resultDecoders`, and `Symbol.dispose`)
+- `src/core.ts` - Pure-type contract types (`RpcContract`, `RpcCaller`, `RpcHandlers`), server handler registration (`createRpcHandler`), wire format types, error classes (`RpcError`, `RpcProtocolError`), and transport-agnostic JSON-RPC 2.0 processor (`processRpc`, `processSingleRequest`)
+- `src/http-batch.ts` - HTTP batch transport: `newHttpBatchRpcResponse` (server) + `newHttpBatchRpcSession` (client with auto-batching, exposing `call`, `notify`, and `Symbol.dispose`)
 - `src/session.ts` - Bidirectional RPC over message transports (`RpcTransport`, `RpcSessionOptions`, `RpcHandlerInput`, `RpcSession`)
 - `src/websocket.ts` - WebSocket transport: `newWorkersWebSocketRpcResponse`, `newWorkersWebSocketRpcSession` (returns `{ ok: true, response, session } | { ok: false, response }`), `newWebSocketRpcSession`
 - `src/index.ts` - Single public entry point re-exporting all public values/types plus `newWorkersRpcResponse`
@@ -38,8 +38,8 @@
 - Always run `npm run fmt` before committing to ensure code passes CI formatting checks
 - Zero runtime dependencies
 - Pure-type contracts: define contracts as TypeScript interfaces with `methods`, `notifications`, or both (no runtime schema/descriptor declarations and no JS `Proxy` traps)
-- Clients share `RpcCaller` (`call("name", params?)` and `notify("name", params?)`), with optional `resultDecoders`
-- Server handlers use `createRpcHandler<Contract>({ methods, notifications }, { decoders? })`, which enforces exhaustiveness at compile time and method/notification kind plus unknown-method rejection (`-32601`) at runtime
+- Clients share `RpcCaller` (`call("name", params?)` and `notify("name", params?)`)
+- Server handlers use `createRpcHandler<Contract>({ methods, notifications })`, which enforces exhaustiveness at compile time and method/notification kind plus unknown-method rejection (`-32601`) at runtime
 - Single entry point via `src/index.ts` -- consumers import from `@jmorrell/jsonrpc`
 - `core.ts` is internal; public API re-exports what consumers need from it
 
