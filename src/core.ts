@@ -244,7 +244,6 @@ export type RpcProtocolErrorCode =
   | "INVALID_MESSAGE" // non-object message received
   | "UNROUTABLE_MESSAGE" // message is neither request nor response
   | "INVALID_RESPONSE" // response fails structural validation
-  | "INVALID_PARAMS" // notification params rejected by paramsMode
   | "METHOD_MISMATCH" // received notification for a request/response method
   | "NULL_RESPONSE_ID" // response has null/undefined ID
   | "UNKNOWN_RESPONSE_ID" // no pending call for response ID
@@ -277,8 +276,6 @@ export type RpcHandlerOptions = {
   /** Select the public representation of a handler failure. Must return synchronously. */
   serializeError?: (error: unknown, method: string) => JsonRpcErrorResponse["error"];
   middleware?: <T>(context: RpcHandlerContext, next: () => Promise<T>) => Promise<T>;
-  /** Control whether incoming array params are accepted ("any", default) or rejected ("named-only"). */
-  paramsMode?: "any" | "named-only";
 };
 
 /**
@@ -463,20 +460,6 @@ export async function processSingleRequest(
   }
 
   const invoke = async (): Promise<JsonRpcResponse | null> => {
-    if (options?.paramsMode === "named-only" && Array.isArray(params)) {
-      if (isNotification) {
-        options.onError?.(
-          new RpcProtocolError(
-            "INVALID_PARAMS",
-            `Expected named object params for "${methodName}"`,
-            { method: methodName },
-          ),
-        );
-        return null;
-      }
-      return errorResponse(id, -32602, "Invalid params");
-    }
-
     try {
       const result = params === undefined ? await entry.fn() : await entry.fn(params);
       return isNotification ? null : successResponse(id, result);
