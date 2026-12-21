@@ -233,7 +233,6 @@ Server handlers and `RpcSession` accept `RpcHandlerOptions`:
 - `onError?: (err: RpcProtocolError) => void`. Receives protocol diagnostics.
 - `serializeError?: (error: unknown, method: string) => { code: number; message: string; data?: unknown }`. Synchronously maps thrown handler errors to JSON-RPC error objects.
 - `middleware?: <T>(context: RpcHandlerContext, next: () => Promise<T>) => Promise<T>`. Wraps single requests with `{ kind: "request", method }`, including 1-item batches, and multi-item batches with `{ kind: "batch", methods }`.
-- `paramsMode?: "any" | "named-only"`. Defaults to `"any"`. `"named-only"` rejects array params with `-32602` on requests and reports `INVALID_PARAMS` on notifications.
 
 ## Error handling
 
@@ -300,7 +299,6 @@ Protocol diagnostics are reported via `onError` as `RpcProtocolError` instances 
 | `INVALID_MESSAGE`     | Non-object message received                     |
 | `UNROUTABLE_MESSAGE`  | Message is neither request nor response         |
 | `INVALID_RESPONSE`    | Response fails structural validation            |
-| `INVALID_PARAMS`      | Notification params rejected by `paramsMode`    |
 | `METHOD_MISMATCH`     | Notification sent for a request/response method |
 | `NULL_RESPONSE_ID`    | Response has null or undefined ID               |
 | `UNKNOWN_RESPONSE_ID` | No pending call for response ID                 |

@@ -578,41 +578,6 @@ describe("processRpc notifications and kind enforcement", () => {
   });
 });
 
-// --- paramsMode ---
-
-describe("paramsMode", () => {
-  it("paramsMode: 'named-only' rejects array params on requests and notifications", async () => {
-    const onError = vi.fn();
-    interface C {
-      methods: { add(params: [number, number]): number };
-      notifications: { ping(params: unknown[]): void };
-    }
-    const handler = createRpcHandler<C>({
-      methods: { add: ([a, b]) => a + b },
-      notifications: { ping: () => {} },
-    });
-
-    const reqRes = await processRpc(
-      { jsonrpc: "2.0", id: 1, method: "add", params: [1, 2] },
-      handler,
-      { paramsMode: "named-only", onError },
-    );
-    expect(reqRes).toEqual({
-      jsonrpc: "2.0",
-      id: 1,
-      error: { code: -32602, message: "Invalid params" },
-    });
-
-    const notifRes = await processRpc({ jsonrpc: "2.0", method: "ping", params: [1] }, handler, {
-      paramsMode: "named-only",
-      onError,
-    });
-    expect(notifRes).toBeNull();
-    expect(onError).toHaveBeenCalledOnce();
-    expect(onError.mock.calls[0][0]).toMatchObject({ code: "INVALID_PARAMS", method: "ping" });
-  });
-});
-
 // --- Middleware ---
 
 describe("middleware", () => {
